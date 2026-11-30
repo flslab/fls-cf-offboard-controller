@@ -617,7 +617,8 @@ def log_vars_for_crazysim(mission):
     odometry is captured independently by the CrazySim runner.
     """
     from Interaction.specific_force_runtime import requested
-    if requested(mission):
+    from Interaction.terminal_shadow import requested as terminal_shadow_requested
+    if requested(mission) or terminal_shadow_requested(mission):
         return log_vars_for_mission(mission)
     return {
         'VEL_ORI': VEL_ORI,
@@ -1040,6 +1041,8 @@ def log_vars_for_mission(mission):
         selected['FIRMWARE_BRAKE'] = firmware_brake_log_vars(mission)
         from Interaction.roll_diagnostics import add_roll_diagnostics
         from Interaction.position_handoff import add_handoff_logs
+        from Interaction.terminal_shadow import log_groups as terminal_shadow_logs
+        selected.update(terminal_shadow_logs(mission))
         return add_handoff_logs(add_imu_logs(add_roll_diagnostics(selected, mission), mission), mission)
     # A dormant diagnostic must not make a legacy mission fail because it
     # happens to carry an old or misspelled shadow-mode value.  Mode validation
