@@ -9,6 +9,8 @@ import numpy as np
 
 from Interaction.position_follow import PositionVelocityFollower
 
+IMPULSE_ENDPOINT_ACCEL_CAP_M_S2 = .35
+
 DEFAULTS = {
     'enabled': True,
     'transition_s': .25,
@@ -109,7 +111,7 @@ class PositionHandoff:
 
     def reset(self):
         self.started = self.last_time = self.last_motion_time = None
-        self.anchor = self.last_motion_velocity = self.initial_acceleration = None
+        self.anchor = self.goal = self.last_motion_velocity = self.initial_acceleration = None
         self.acceleration = np.zeros(2)
         self.measured_acceleration = np.zeros(2)
         self.settled_since = None
@@ -121,7 +123,7 @@ class PositionHandoff:
 
     def update(self, *, position, velocity, attitude_rpy, angular_velocity,
                motion_position, motion_velocity, timestamp, motion_time, height,
-               incoming_rp_deg=None, allow_hold=True):
+               incoming_rp_deg=None, allow_hold=True, goal_m=None):
         vectors = [np.asarray(x, dtype=float) for x in
                    (position, velocity, attitude_rpy, angular_velocity, motion_position, motion_velocity)]
         if any(x.shape != (3,) or not np.isfinite(x).all() for x in vectors):
@@ -136,6 +138,11 @@ class PositionHandoff:
         decay = 9.81 * np.radians(self.kv)
         max_accel = self.position_options['max_brake_acceleration_m_s2']
         if not self.active:
+            if goal_m is not None:
+                goal = np.asarray(goal_m, dtype=float)
+                if goal.shape != (3,) or not np.isfinite(goal).all():
+                    raise ValueError('Position handoff goal requires finite XYZ')
+                self.goal = goal.copy()
             rp = np.asarray(incoming_rp_deg, dtype=float)
             if rp.shape != (2,) or not np.isfinite(rp).all():
                 raise ValueError('Position handoff requires the outgoing roll/pitch command')
@@ -161,9 +168,15 @@ class PositionHandoff:
             self.measured_acceleration += alpha*(acceleration-self.measured_acceleration)
             self.last_motion_time = motion_time
             self.last_motion_velocity = mv[:2].copy()
-        position_error = np.zeros(2) if self.anchor is None else self.anchor[:2]-mp[:2]
+        reference = self.goal if self.goal is not None else self.anchor
+        position_error = np.zeros(2) if reference is None else reference[:2]-mp[:2]
         error_body = self.kp*(rotation @ position_error) - rotation @ mv[:2]
         desired = rotation.T @ (decay*error_body)
+        if self.goal is not None:
+            # A moderate, critically damped correction keeps the jerk limiter
+            # from turning a small endpoint error into repeated overshoot.
+            desired = 2.25 * position_error - 3.0 * mv[:2]
+            max_accel = min(max_accel, IMPULSE_ENDPOINT_ACCEL_CAP_M_S2)
         norm = np.linalg.norm(desired)
         if norm > max_accel:
             desired *= max_accel/norm
@@ -178,6 +191,7 @@ class PositionHandoff:
         self.acceleration += change
         stable = (allow_hold and fraction == 1.
             and np.linalg.norm(mv[:2]) <= self.options['settle_speed_m_s']
+            and (self.goal is None or np.linalg.norm(position_error) <= .025)
             and np.linalg.norm(np.degrees(rpy[:2])) <= self.options['settle_tilt_deg']
             and np.linalg.norm(np.degrees(rates[:2])) <= self.options['settle_rate_deg_s']
             and np.linalg.norm(self.measured_acceleration) <= self.options['settle_acceleration_m_s2']
@@ -187,7 +201,8 @@ class PositionHandoff:
                 if self.settled_since is None:
                     self.settled_since = motion_time
                 if motion_time-self.settled_since >= self.options['settle_dwell_s']:
-                    self.anchor = np.array([*mp[:2], height])
+                    anchor_xy = mp[:2] if self.goal is None else self.goal[:2]
+                    self.anchor = np.array([*anchor_xy, height])
                     self.complete = True
             elif not stable:
                 self.settled_since = None
@@ -206,6 +221,7 @@ class PositionHandoff:
         self.last_time = timestamp
         status = {'position_handoff_complete': self.complete,
             'position_handoff_elapsed_s': elapsed, 'position_handoff_allow_hold': bool(allow_hold),
+            'position_handoff_goal_m': None if self.goal is None else self.goal.tolist(),
             'position_handoff_anchor_m': None if self.anchor is None else self.anchor.tolist(),
             'position_handoff_acceleration_m_s2': self.acceleration.tolist(),
             'position_handoff_measured_acceleration_m_s2': self.measured_acceleration.tolist(),

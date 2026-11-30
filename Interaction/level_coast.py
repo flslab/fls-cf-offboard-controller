@@ -18,11 +18,15 @@ from Interaction.position_follow import PositionVelocityFollower, validate_posit
 from Interaction.position_handoff import (
     PositionHandoff, validate_position_handoff, incoming_attitude_command,
     smooth_hover_transition_enabled, FreshAttitudeCommandUnavailable,
+    IMPULSE_ENDPOINT_ACCEL_CAP_M_S2,
 )
 from Interaction.wrench_model_calibration import (
     DEFAULT_CALIBRATION_PATH, apply_detection_calibration,
 )
 from Interaction.initial_y_motion import InitialYMotion, validate_initial_motion
+from Interaction.push_force_rendering import (
+    configuration as push_force_configuration, send as send_push_force,
+)
 
 # Historical name: delay before the selected contact/coast command policy.
 # Keep the fixed position hold during this interval; 0.0 switches immediately.
@@ -57,6 +61,8 @@ def validate_level_coast(config, *, sensor_available):
     options = dict(config.get('level_coast') or {})
     specific_force_requested({'Interaction': {'config': config}})
     options.update(resolve_command_modes(options))
+    if 'push_force_rendering' in options:
+        options['push_force_rendering'] = push_force_configuration(options)
     from Interaction.estimator_hover_live import requested
     requested({'Interaction': {'config': config}})
     if 'ram_trace' in options:
@@ -394,11 +400,22 @@ def run_level_coast(owner, config):
     )
     options = validate_level_coast(
         config, sensor_available=getattr(owner, 'force_sensor', None) is not None)
+    push_force = options.get('push_force_rendering')
+    if push_force is not None and getattr(owner.cf, '_push_force_rendering', None) != push_force:
+        raise RuntimeError('FC push rendering was not configured before takeoff')
     scurve_mode = options['coast_command_mode'] == 'scurve'
     scurve_coast = scurve_mode and options['coasting_enabled']
     switch_estimators = scurve_mode and options['estimator_switch_at'] != 'never'
     handoff_enabled = (options['coasting_enabled'] and options['smooth_hover_transition']
                        and options['position_handoff']['enabled'])
+    from Interaction.impulse_stop import (
+        IMPULSE_MAX_SAMPLE_GAP_S, ImpulseStop, configuration as impulse_stop_configuration,
+    )
+    impulse_options = impulse_stop_configuration(owner.mission)
+    impulse_stop = ImpulseStop(impulse_options, IMPULSE_MAX_SAMPLE_GAP_S) if impulse_options is not None else None
+    impulse_release_sample = None
+    impulse_capture_goal = None
+    firmware_position_capture = False
     curve = selector = None
     hover_xy = getattr(owner.cf, '_estimator_hover_xy', None)
     if options.get('estimator_hover_xy', False) and hover_xy is None:
@@ -504,12 +521,12 @@ def run_level_coast(owner, config):
             attitude_rpy=state['attitude_rpy'], angular_velocity=state['angular_velocity'],
             motion_position=motion_position, motion_velocity=motion_velocity,
             timestamp=state['time'], motion_time=motion_time, height=nominal[2],
-            incoming_rp_deg=incoming, allow_hold=allow_hold)
+            incoming_rp_deg=incoming, allow_hold=allow_hold, goal_m=impulse_capture_goal)
         owner.check_interaction_boundary(target)
         return target, capture_status
 
     def send():
-        if curve is not None and curve.active:
+        if firmware_position_capture or (curve is not None and curve.active):
             # An LL packet would stop the firmware's curve/terminal hold.
             return
         if handoff is not None and handoff.active:
@@ -519,6 +536,8 @@ def run_level_coast(owner, config):
                 raise StaleLocalizationError('Position capture/hover state is stale at command send')
         if command_mode in ('position_follow', 'position_capture') or (handoff is not None and handoff.active):
             owner.lo_commander.send_position_setpoint(*position_command, yaw)
+        elif command_mode == 'firmware_push_render':
+            send_push_force(owner.cf, cycle.interaction_direction_xy, nominal[2])
         elif command_mode == 'level_zdistance':
             owner.lo_commander.send_zdistance_setpoint(0., 0., 0., float(nominal[2]))
         elif yaw is not None:
@@ -710,23 +729,30 @@ def run_level_coast(owner, config):
                 }
             sample_now = time.monotonic()
             curve_completed = curve.poll(sample_now) if curve is not None else False
+            firmware_capture_done = (curve_completed and curve.distance_controlled
+                                     and curve.endpoint_tracking)
             curve_capture_incoming = None
-            if (curve_completed and handoff is not None and not handoff.active
+            if (curve_completed and not firmware_capture_done
+                    and handoff is not None and not handoff.active
                     and cycle.phase == 'coast' and not started):
                 try:
                     curve_capture_incoming = incoming_attitude_command(
                         owner.log_manager, state['time'], time.time(),
                         options['position_handoff']['max_command_age_s'],
                         state_cf_timestamp_ms=state.get('cf_timestamp_ms'))
-                except FreshAttitudeCommandUnavailable:
+                    incoming_accel = 9.81 * math.radians(math.hypot(*curve_capture_incoming))
+                    if curve.distance_controlled and incoming_accel > IMPULSE_ENDPOINT_ACCEL_CAP_M_S2:
+                        raise FreshAttitudeCommandUnavailable('Waiting for the impulse endpoint attitude to settle')
+                except FreshAttitudeCommandUnavailable as error:
+                    timeout = .30 if curve.distance_controlled else HANDOFF_COMMAND_WAIT_S
                     waiting_now = time.monotonic()
                     if handoff_command_wait_started is None:
                         handoff_command_wait_started = waiting_now
                         owner._log_event('Level Coast Capture Waiting For Command', {
-                            'timeout_s': HANDOFF_COMMAND_WAIT_S,
+                            'timeout_s': timeout, 'reason': str(error),
                             'max_command_age_s': options['position_handoff']['max_command_age_s'],
                             'control_owner': 'firmware_endpoint_hold'})
-                    if waiting_now-handoff_command_wait_started >= HANDOFF_COMMAND_WAIT_S:
+                    if waiting_now-handoff_command_wait_started >= timeout:
                         raise
                     # Do not cancel the FC hold, switch estimator, or emit an
                     # LL packet. Retry from freshly checked state next loop.
@@ -737,12 +763,33 @@ def run_level_coast(owner, config):
             # The firmware curve and estimator-restoration acknowledgement still finish first.
             curve_hold = (curve.hold_notice['hold_position_m']
                           if curve_completed and options['smooth_hover_transition'] else None)
+            if curve_hold is not None and curve.distance_controlled:
+                impulse_capture_goal = curve_hold
             changed = cycle.update(
                 state['position'], state['velocity'], sample_now,
                 armed=gate.armed and yaw_ready and hover_ready, started=started, released=released,
                 interaction_direction=direction, interaction_direction_source=direction_source,
                 stop_velocity=stop_velocity, curve_completed=curve_completed,
                 curve_hold_position=curve_hold)
+            if firmware_capture_done and cycle.phase == 'capture':
+                details = {'coast_command_mode': 'scurve', 'capture_owner': 'firmware',
+                           'hold_position_m': curve_hold,
+                           'firmware_capture_us_mod32': curve.hold_notice['firmware_hold_us_mod32']}
+                owner._log_event('Level Coast Position Capture Started', details)
+                cycle.update(state['position'], state['velocity'], sample_now,
+                             capture_completed=True, capture_hold_position=curve_hold)
+                firmware_position_capture = True
+                owner._log_event('Level Coast Position Capture Completed', details)
+            if impulse_stop is not None:
+                if changed and cycle.phase == 'contact':
+                    impulse_stop.begin()
+                    impulse_release_sample = None
+                if cycle.phase == 'contact' or (previous == 'contact' and released):
+                    imu_time = imu_inputs.get('imu_timestamp')
+                    if pipeline.last_impulse_ready:
+                        impulse_stop.sample(imu_time, output.estimate.external_force)
+                    if released:
+                        impulse_release_sample = imu_time
             # Calibration and arming have completed before the first ready
             # sample. Only this initial ready interval may move the reference.
             # Accepted contact permanently retires it, including delayed contact.
@@ -794,6 +841,8 @@ def run_level_coast(owner, config):
                         owner._log_event('Level Coast Estimator Changed', {
                             'confirmed_estimator': 2, 'reason': 'curve_complete'})
             if changed and cycle.phase == 'contact' and handoff is not None:
+                firmware_position_capture = False
+                impulse_capture_goal = None
                 handoff.reset()
                 handoff_restore_requested = False
                 handoff_restore_ready_since = None
@@ -802,8 +851,19 @@ def run_level_coast(owner, config):
                     and not curve.active and selector.ready(sample_now)):
                 # The event time is this confirmed release/dispatch epoch;
                 # Arduino ID is optional metadata for vel/model detectors.
+                release_options = {}
+                if impulse_stop is not None:
+                    request = impulse_stop.request(cycle.interaction_direction_xy, state['position'],
+                                                   owner.bounds, impulse_release_sample)
+                    if request is None:
+                        owner._log_event('Impulse Stop Unavailable', {'reason': 'incomplete_kid_impulse'})
+                    elif request['stop_limit_m'] <= 0:
+                        raise RuntimeError('No boundary clearance for impulse stop')
+                    else:
+                        release_options['impulse_request'] = request
                 accepted = curve.begin(height=nominal[2], release_monotonic_s=time.monotonic(),
-                                       sample_id=sensor.get('force_sensor_arduino_time_ms', 0))
+                                       sample_id=sensor.get('force_sensor_arduino_time_ms', 0),
+                                       **release_options)
                 if accepted is False:
                     # Waiting for the ACK/rejection log can outlive this loop's
                     # original sample. Capture from fresh state, keeping the
@@ -845,6 +905,9 @@ def run_level_coast(owner, config):
             command_mode = ('firmware_scurve' if curve is not None and curve.active else
                             ('position_follow' if selected_mode == 'position' else 'level_zdistance')
                             if cycle.level else 'position_hold')
+            if (push_force is not None and cycle.phase == 'contact' and cycle.level
+                    and cycle.interaction_direction_xy is not None):
+                command_mode = 'firmware_push_render'
             position_status = {}
             if position_follower is not None:
                 # A release can reach hold in the same sample: capture according
@@ -907,8 +970,8 @@ def run_level_coast(owner, config):
                 command_mode = 'position_hold' if handoff.complete else 'position_capture'
             if not scurve_mode:
                 owner._set_contact_pid_attitude_authority(command_mode == 'level_zdistance')
-            if command_mode != 'firmware_scurve':
-                owner._translation_high_level_active = False
+            owner._translation_high_level_active = (
+                firmware_position_capture or command_mode == 'firmware_scurve')
             if (previous_command_mode == 'level_zdistance' and command_mode != 'level_zdistance'
                     and position_follower is None and not scurve_coast):
                 # Mixed/position runs already have zero XY I gains for the whole
@@ -942,7 +1005,8 @@ def run_level_coast(owner, config):
                     'since_detection_s': (None if cycle.detected_at is None
                                           else sample_now - cycle.detected_at),
                 })
-                labels = {'position_hold': 'hold', 'position_follow': 'pos', 'level_zdistance': 'ori',
+                labels = {'position_hold': 'hold', 'position_follow': 'pos',
+                          'level_zdistance': 'ori', 'firmware_push_render': 'force render',
                           'firmware_scurve': 's-curve', 'position_capture': 'capture'}
                 print(f'[interaction] cmd: {labels[previous_command_mode]} -> {labels[command_mode]}', flush=True)
             if released:
@@ -978,11 +1042,12 @@ def run_level_coast(owner, config):
                                     else sample_now - cycle.grace_started),
                 'command_mode': command_mode,
                 'scurve_active': curve is not None and curve.active,
+                'firmware_position_capture': firmware_position_capture,
                 'scurve_endpoint_received': curve is not None and curve.hold_notice is not None,
                 'estimator_switch_at': options['estimator_switch_at'] if scurve_mode else None,
                 'coasting_enabled': options['coasting_enabled'],
                 'yaw_target_deg': None if command_mode == 'level_zdistance' else yaw,
-                'yaw_rate_target_deg_s': 0. if command_mode == 'level_zdistance' else None,
+                'yaw_rate_target_deg_s': 0. if command_mode in ('level_zdistance', 'firmware_push_render') else None,
                 **position_status,
                 **initial_motion_status,
                 'yaw_rate_damping': options['yaw_rate_damping'],

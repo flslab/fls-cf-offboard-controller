@@ -107,10 +107,13 @@ class FirmwareSCurveCoast:
         self.hold_notice = None
         self.started_at = None
         self.active = False
+        self.distance_controlled = False
         brake = owner.mission['Interaction']['config']['wrench_interaction']['firmware_auto_brake']
-        self.timeout_s = float(brake.get('stop_max_time_s', 6.)) + 1.
+        self.endpoint_tracking = (brake.get('impulse_stop') or {}).get('endpoint_tracking', False)
+        # Endpoint convergence can continue after the nominal reference ends.
+        self.timeout_s = float(brake.get('stop_max_time_s', 6.)) + (2. if self.endpoint_tracking else 1.)
 
-    def begin(self, *, height, release_monotonic_s, sample_id=0):
+    def begin(self, *, height, release_monotonic_s, sample_id=0, impulse_request=None):
         owner = self.owner
         owner.lo_commander.send_zdistance_setpoint(0., 0., 0., float(height))
         owner._translation_exit_target = None
@@ -121,12 +124,16 @@ class FirmwareSCurveCoast:
             baseline_timeouts=baseline.get('hlCommander.pRelAutoTime'))
         self.completion = FirmwareHoldNotification(owner.cf, session_id=self.session, sequence=self.sequence)
         self.completion.__enter__()
+        request_options = {}
+        if impulse_request is not None:
+            request_options['distance_request'] = tuple(impulse_request[key] for key in
+                ('stop_distance_m', 'stop_limit_m', 'stop_heading_rad'))
         try:
             event = handoff_pi_release_to_firmware(
                 owner.cf, session_id=self.session, sequence=self.sequence,
                 arduino_sample_ms=int(sample_id or 0),
                 pi_receive_monotonic_ns=int(round(release_monotonic_s * 1e9)),
-                firmware_auto_brake_armed=True)
+                firmware_auto_brake_armed=True, **request_options)
         except FirmwareReleaseRejectedError as error:
             packet, details = owner._capture_firmware_release_rejection(
                 receipt, baseline_reject_count=baseline.get('hlCommander.pRelAutoRej'))
@@ -148,8 +155,9 @@ class FirmwareSCurveCoast:
             raise
         owner._translation_high_level_active = True
         self.active = True
+        self.distance_controlled = impulse_request is not None
         self.hold_notice = None
-        owner._log_event('Firmware Post-Release Brake Handoff', {**event, 'brake_mode': 'scurve'})
+        owner._log_event('Firmware Post-Release Brake Handoff', {**event, **(impulse_request or {}), 'brake_mode': 'scurve'})
         print('[interaction] coast: s-curve', flush=True)
         return True
 
@@ -178,9 +186,11 @@ class FirmwareSCurveCoast:
                 self.hold_notice = notice
                 if not self.defer_estimator_restore:
                     self.selector.request(False, now)
+                endpoint_tracking = self.distance_controlled and self.endpoint_tracking
                 self.owner._log_event('Level Coast S-Curve Completed', {
-                    **notice, 'completion_condition': 'firmware_curve_endpoint',
-                    'velocity_threshold_used': False})
+                    **notice, 'completion_condition': ('impulse_endpoint_handoff' if endpoint_tracking
+                                                       else 'firmware_curve_endpoint'),
+                    'velocity_threshold_used': endpoint_tracking})
                 print('[interaction] s-curve done -> position capture' if self.defer_estimator_restore
                       else '[interaction] s-curve done -> default estimator', flush=True)
             elif now - self.started_at > self.timeout_s:
@@ -194,6 +204,7 @@ class FirmwareSCurveCoast:
             self.completion.__exit__(None, None, None)
             self.completion = None
         self.active = False
+        self.distance_controlled = False
         self.hold_notice = None
         self.sequence = (self.sequence + 1) & 0xFFFF
         if not self.sequence:

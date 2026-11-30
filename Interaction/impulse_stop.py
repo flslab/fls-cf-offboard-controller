@@ -1,0 +1,144 @@
+"""Virtual sliding object and release-distance request for KID level coast."""
+import math
+
+from Interaction.position_handoff import handoff_enabled
+
+IMPULSE_MAX_SAMPLE_GAP_S = .05
+
+
+def configuration(mission):
+    interaction = (mission or {}).get('Interaction') or {}
+    config = interaction.get('config') or {}
+    wrench = config.get('wrench_interaction') or {}
+    brake = wrench.get('firmware_auto_brake') or {}
+    options = brake.get('impulse_stop')
+    if options is None:
+        return None
+    profile = brake.get('analytic_profile', {})
+    if (not isinstance(options, dict) or config.get('detection_method') != 'model'
+            or wrench.get('force_estimator') != 'specific_force'
+            or config.get('level_coast', {}).get('coast_command_mode') != 'scurve'
+            or not handoff_enabled(config) or not (mission or {}).get('boundary_limits')
+            or not brake.get('enabled') or brake.get('mode') != 'scurve'
+            or brake.get('stop_distance_m', 0) != 0
+            or profile.get('shape') != 'velocity_scurve' or profile.get('execution') != 'attitude'
+            or not profile.get('response_compensation') or not profile.get('position_tracking_bandwidth')
+            or profile.get('handoff') != 'curve_endpoint_forward'
+            or profile.get('state_matched_start') or profile.get('friction_from_interaction')):
+        raise ValueError('impulse_stop requires KID specific force and compensated S-curve distance tracking')
+    limits = {'mass_kg': (0.01, 10), 'friction_decel_m_s2': (0.05, 10),
+              'max_distance_m': (0.01, 2), 'boundary_margin_m': (0.05, 1)}
+    for key, (lower, upper) in limits.items():
+        value = options.get(key)
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or not lower <= value <= upper):
+            raise ValueError(f'impulse_stop.{key} must be in [{lower}, {upper}]')
+    if type(options.get('endpoint_tracking', False)) is not bool:
+        raise ValueError('impulse_stop.endpoint_tracking must be boolean')
+    drag = options.get('air_drag_kg_per_m', 0.)
+    if type(drag) not in (int, float) or not math.isfinite(drag) or not 0 <= drag <= 10:
+        raise ValueError('impulse_stop.air_drag_kg_per_m must be in [0, 10]')
+    return options
+
+
+def virtual_stop(speed, mass, friction, air_drag):
+    """Integrate dv/dt = -friction - (air_drag/mass) * v**2 to rest."""
+    distance = speed * speed / (2 * friction)
+    duration = speed / friction
+    drag_ratio = air_drag / mass * speed * speed / friction
+    if drag_ratio > 0:
+        root = math.sqrt(drag_ratio)
+        distance *= math.log1p(drag_ratio) / drag_ratio
+        duration *= math.atan(root) / root
+    return distance, duration
+
+
+class ImpulseStop:
+    def __init__(self, options, max_gap_s):
+        self.options = options
+        self.max_gap_s = max_gap_s
+        self.begin()
+
+    def begin(self):
+        self.impulse = [0., 0.]
+        self.last = None
+        self.intervals = 0
+        self.incomplete = False
+
+    def sample(self, time_s, force):
+        force_xy = tuple(map(float, force[:2]))
+        if time_s is None or not math.isfinite(time_s) or not all(map(math.isfinite, force_xy)):
+            return
+        if self.last is not None:
+            previous_time, previous_force = self.last
+            dt = time_s - previous_time
+            if dt <= 0:
+                return
+            if dt <= self.max_gap_s:
+                for axis in range(2):
+                    self.impulse[axis] += .5 * (previous_force[axis] + force_xy[axis]) * dt
+                self.intervals += 1
+            else:
+                self.incomplete = True
+        self.last = (time_s, force_xy)
+
+    def request(self, direction, position, bounds, release_sample_time):
+        if (direction is None or bounds is None or self.intervals == 0 or self.incomplete
+                or release_sample_time is None
+                or not 0 <= release_sample_time - self.last[0] <= self.max_gap_s):
+            return None
+        direction = tuple(map(float, direction))
+        position = tuple(map(float, position))
+        impulse = max(0., sum(float(value) * axis for value, axis in zip(self.impulse, direction)))
+        mass = self.options['mass_kg']
+        air_drag = self.options.get('air_drag_kg_per_m', 0.)
+        speed = impulse / mass
+        raw_distance, virtual_duration = virtual_stop(
+            speed, mass, self.options['friction_decel_m_s2'], air_drag)
+        margin = self.options['boundary_margin_m']
+        available = self.options['max_distance_m']
+        limit_reason = 'configured_max_distance'
+        for axis, component, coordinate in zip('xy', direction, position):
+            lower, upper = bounds[axis + '_min'] + margin, bounds[axis + '_max'] - margin
+            if not lower < coordinate < upper:
+                available = 0.
+                limit_reason = 'flight_boundary'
+                break
+            if abs(component) > 1e-6:
+                clearance = ((upper if component > 0 else lower) - coordinate) / component
+                if clearance < available:
+                    available = clearance
+                    limit_reason = 'flight_boundary'
+        return {
+            'impulse_ns': impulse, 'virtual_release_speed_m_s': speed,
+            'virtual_distance_m': raw_distance, 'virtual_stop_time_s': virtual_duration,
+            'air_drag_kg_per_m': air_drag, 'stop_distance_m': min(raw_distance, available),
+            'stop_limit_m': available, 'stop_heading_rad': math.atan2(direction[1], direction[0]),
+            'pi_distance_limited': raw_distance > available,
+            'pi_distance_limit_reason': limit_reason if raw_distance > available else None,
+        }
+
+
+def log_groups(mission):
+    options = configuration(mission)
+    if options is None:
+        return {}
+    fields = {
+        'session': 'uint32_t', 'seq': 'uint16_t', 'active': 'uint8_t',
+        'clamp': 'uint8_t', 'requested': 'float', 'planned': 'float', 'duration': 'float',
+    }
+    groups = {'IMPULSE_STOP': {'log_period_ms': 100, **{
+        'prImp.' + key: {'type': kind, 'data': []} for key, kind in fields.items()
+    }}}
+
+    if options.get('endpoint_tracking'):
+        edge_fields = {
+            'session': 'uint32_t', 'seq': 'uint16_t', 'postMs': 'uint16_t',
+            'impAlong': 'float', 'impCross': 'float', 'impTarget': 'float',
+            'impSpeed': 'uint16_t', 'impPeak': 'uint16_t', 'impStatus': 'uint8_t',
+            'impValid': 'uint8_t',
+        }
+        groups['IMPULSE_EDGE'] = {'log_period_ms': 100, **{
+            'prTerm.' + key: {'type': kind, 'data': []} for key, kind in edge_fields.items()
+        }}
+    return groups

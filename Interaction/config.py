@@ -982,6 +982,7 @@ def log_vars_for_mission(mission):
     available to standalone tools and legacy comparison runs.
     """
     from Interaction.specific_force_runtime import add_imu_logs
+    from Interaction.push_force_rendering import log_groups as push_force_logs
     # Validate before logger startup/arming, including unsupported behaviors.
     add_imu_logs({}, mission)
     try:
@@ -1042,7 +1043,10 @@ def log_vars_for_mission(mission):
         from Interaction.roll_diagnostics import add_roll_diagnostics
         from Interaction.position_handoff import add_handoff_logs
         from Interaction.terminal_shadow import log_groups as terminal_shadow_logs
+        from Interaction.impulse_stop import log_groups as impulse_stop_logs
         selected.update(terminal_shadow_logs(mission))
+        selected.update(impulse_stop_logs(mission))
+        selected.update(push_force_logs(mission))
         return add_handoff_logs(add_imu_logs(add_roll_diagnostics(selected, mission), mission), mission)
     # A dormant diagnostic must not make a legacy mission fail because it
     # happens to carry an old or misspelled shadow-mode value.  Mode validation
@@ -1051,7 +1055,7 @@ def log_vars_for_mission(mission):
         {**LOG_VARS, 'YAW_CTL': YAW_CTL}
         if onboard_yaw_log_required(mission) else LOG_VARS
     )
-    ordinary_logs = add_imu_logs(ordinary_logs, mission)
+    ordinary_logs = add_imu_logs(ordinary_logs, mission) | push_force_logs(mission)
     if not enabled:
         return ordinary_logs
     if mode not in ('onboard_mirror', 'inertial_position'):

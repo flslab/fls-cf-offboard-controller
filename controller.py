@@ -372,6 +372,8 @@ class Controller:
         self.firmware_auto_brake_enabled = enabled
         from Interaction.terminal_shadow import requested as terminal_shadow_requested
         terminal_shadow_requested(self.mission)
+        from Interaction.impulse_stop import configuration as impulse_stop_configuration
+        impulse_stop_configuration(self.mission)
         from Interaction.firmware_pid_reset import reset_parameters
         self._firmware_reset_config = {key: mode[key] for key in (
             'reset_on_mode_change', 'reset_xy_on_scurve_transition') if key in mode}
@@ -621,6 +623,14 @@ class Controller:
         capabilities = {'hlCommander.pRelEnd': 1} if analytic.get('hlCommander.pRelHold') == 3 else {}
         request_opt_in = (getattr(self, '_firmware_stop_deceleration_explicit', False) or
                           (bool(analytic) and self.firmware_auto_brake_stop_distance_m > 0))
+        from Interaction.impulse_stop import configuration as impulse_stop_configuration
+        impulse_stop = impulse_stop_configuration(self.mission)
+        if impulse_stop is not None:
+            capabilities['hlCommander.pRelImpVer'] = 1
+            request_opt_in = True
+        endpoint_control = (impulse_stop or {}).get('endpoint_tracking', False)
+        if endpoint_control or 'pRelImpEnd' in toc.get('hlCommander', {}):
+            curve_expected['hlCommander.pRelImpEnd'] = int(endpoint_control)
         if request_opt_in:
             capabilities['hlCommander.pRelReqVer'] = 1
         if request_opt_in or 'pRelScA' in toc.get('hlCommander', {}):
@@ -2289,7 +2299,11 @@ class Controller:
                 (translation.get('level_coast') or {}).get('coast_command_mode') == 'scurve'):
             required['POSITION_HANDOFF'] = ('controller.roll', 'controller.pitch')
         from Interaction.terminal_shadow import log_groups as terminal_shadow_logs
-        for name, fields in terminal_shadow_logs(self.mission).items():
+        from Interaction.impulse_stop import log_groups as impulse_stop_logs
+        from Interaction.push_force_rendering import log_groups as push_force_logs
+        diagnostic_groups = (terminal_shadow_logs(self.mission) | impulse_stop_logs(self.mission)
+                             | push_force_logs(self.mission))
+        for name, fields in diagnostic_groups.items():
             required[name] = tuple(field for field in fields if field != 'log_period_ms')
         run = getattr(self.args, 'contact_attitude_run', None)
         if run in (2, 3):
@@ -2535,6 +2549,15 @@ class Controller:
                 self.cf._level_coast_estimator_selector = selector
         else:
             self._setup_firmware_pid_reset_params()
+
+        translation = (self.mission or {}).get('Interaction', {}).get('config', {})
+        if translation.get('behavior') == 'level_coast':
+            from Interaction.push_force_rendering import configuration, prepare
+            push_force = configuration(translation.get('level_coast') or {})
+            if push_force is not None:
+                if self.args.controller_type != 'pid':
+                    raise ValueError('FC push rendering requires the PID controller')
+                prepare(self.cf, push_force)
 
         self._prepare_offboard_yaw_damping()
         self._prepare_offboard_position_control()
