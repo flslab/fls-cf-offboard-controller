@@ -66,6 +66,8 @@ logger = logging.getLogger(__name__)
 IMU_VALIDATION_SWARM_API = 2
 # Controller safety limits in m/s; mission YAML cannot override these.
 MAX_VICON_TAKEOFF_SPEED = 0.25
+VICON_INITIAL_TAKEOFF_HEIGHT = 1.0
+VICON_INITIAL_TAKEOFF_SPEED = 0.5
 MAX_TRACKER_TAKEOFF_SPEED = 0.25
 
 pos_update_time_log = []
@@ -1607,13 +1609,19 @@ class Controller:
             self._takeoff_with_localizer(takeoff_speed)
             return
 
-        if getattr(self.args, 'vicon', False):
+        staged_vicon = (getattr(self.args, 'vicon', False)
+                        and self.args.takeoff_altitude > VICON_INITIAL_TAKEOFF_HEIGHT)
+        initial_altitude = self.args.takeoff_altitude
+        if staged_vicon:
+            initial_altitude = VICON_INITIAL_TAKEOFF_HEIGHT
+            takeoff_speed = VICON_INITIAL_TAKEOFF_SPEED
+        elif getattr(self.args, 'vicon', False):
             takeoff_speed = min(takeoff_speed, MAX_VICON_TAKEOFF_SPEED)
-        logger.info(f"Taking off to {self.args.takeoff_altitude}m at {takeoff_speed}m/s ...")
+        logger.info(f"Taking off to {initial_altitude}m at {takeoff_speed}m/s ...")
         if getattr(self, '_imu_validation_capture', None) is not None:
             self._imu_validation_capture.wait_until_fly_ready()
         self.flying = True
-        t = self.args.takeoff_altitude / takeoff_speed
+        t = initial_altitude / takeoff_speed
         if getattr(self.args, 'imu_validation_session', None):
             # This workflow keeps the aircraft powered to retain the IMU
             # session. LL ownership can survive a previous flight/connection.
@@ -1621,14 +1629,31 @@ class Controller:
             # notify alone could resume an old plan or a stopped planner.
             handoff_to_high_level(
                 self.ll_commander, self.hl_commander, 'takeoff',
-                self.args.takeoff_altitude, t, yaw=self.args.init_yaw,
+                initial_altitude, t, yaw=self.args.init_yaw,
                 dry_run=self.args.droneless,
             )
             logger.info('IMU validation takeoff accepted; high-level control active')
         else:
             self.hl_commander.takeoff(
-                self.args.takeoff_altitude, t, yaw=self.args.init_yaw)
+                initial_altitude, t, yaw=self.args.init_yaw)
         self._safe_sleep(t + 1)
+        if staged_vicon:
+            self._finish_vicon_takeoff(self.hl_commander)
+
+    def _finish_vicon_takeoff(self, commander):
+        """Continue from the 1 m Vicon takeoff stage to the mission altitude."""
+        speed = min((self.mission or {}).get('takeoff_speed', 0.5),
+                    MAX_VICON_TAKEOFF_SPEED)
+        if not math.isfinite(speed) or speed <= 0:
+            raise ValueError("takeoff speed must be positive")
+        duration = max(0.5, (self.args.takeoff_altitude
+                             - VICON_INITIAL_TAKEOFF_HEIGHT) / speed)
+        logger.info("Continuing Vicon takeoff to %.3fm at %.3fm/s",
+                    self.args.takeoff_altitude, speed)
+        commander.go_to(self.init_coord[0], self.init_coord[1],
+                        self.args.takeoff_altitude, self.args.init_yaw,
+                        duration, relative=False)
+        self._safe_sleep(duration + 1)
 
     def _takeoff_with_localizer(self, speed):
         if not math.isfinite(speed) or speed <= 0:
@@ -1921,12 +1946,20 @@ class Controller:
         logger.info(f"[Recap] Taking off to {self.args.takeoff_altitude}m ...")
         self.flying = True
         speed = 0.5
-        if getattr(self.args, 'vicon', False):
+        altitude = self.args.takeoff_altitude
+        staged_vicon = (getattr(self.args, 'vicon', False)
+                        and altitude > VICON_INITIAL_TAKEOFF_HEIGHT)
+        if staged_vicon:
+            altitude = VICON_INITIAL_TAKEOFF_HEIGHT
+            speed = VICON_INITIAL_TAKEOFF_SPEED
+        elif getattr(self.args, 'vicon', False):
             speed = min(speed, MAX_VICON_TAKEOFF_SPEED)
-        t = self.args.takeoff_altitude / speed
+        t = altitude / speed
         self.cf.high_level_commander.takeoff(
-            self.args.takeoff_altitude, t, yaw=self.args.init_yaw)
+            altitude, t, yaw=self.args.init_yaw)
         self._safe_sleep(t + 1)
+        if staged_vicon:
+            self._finish_vicon_takeoff(self.cf.high_level_commander)
         # Refresh init_coord so land() can return to the right spot.
         # if self.mocap:
         #     self.init_coord = self._get_latest_mocap_frame()["tvec"]
