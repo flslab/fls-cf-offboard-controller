@@ -365,6 +365,8 @@ class Controller:
         if type(enabled) is not bool:
             raise ValueError('firmware_auto_brake.enabled must be boolean')
         self.firmware_auto_brake_enabled = enabled
+        from Interaction.terminal_shadow import requested as terminal_shadow_requested
+        terminal_shadow_requested(self.mission)
         from Interaction.firmware_pid_reset import reset_parameters
         self._firmware_reset_config = {key: mode[key] for key in (
             'reset_on_mode_change', 'reset_xy_on_scurve_transition') if key in mode}
@@ -602,6 +604,10 @@ class Controller:
         reset_expected = reset_parameters(getattr(self, '_firmware_reset_config', {}), toc)
         analytic = getattr(self, '_firmware_analytic_expected', {})
         curve_expected = dict(analytic)
+        from Interaction.terminal_shadow import PARAMETER, requested as terminal_shadow_requested
+        terminal_shadow = terminal_shadow_requested(self.mission)
+        if terminal_shadow or PARAMETER.split('.')[1] in toc.get('hlCommander', {}):
+            curve_expected[PARAMETER] = int(terminal_shadow)
         translation = (self.mission or {}).get('Interaction', {}).get('config', {})
         if (translation.get('behavior') == 'level_coast'
                 and (translation.get('level_coast') or {}).get('coast_command_mode') == 'scurve'):
@@ -2236,6 +2242,9 @@ class Controller:
         if (handoff_enabled(translation) and
                 (translation.get('level_coast') or {}).get('coast_command_mode') == 'scurve'):
             required['POSITION_HANDOFF'] = ('controller.roll', 'controller.pitch')
+        from Interaction.terminal_shadow import log_groups as terminal_shadow_logs
+        for name, fields in terminal_shadow_logs(self.mission).items():
+            required[name] = tuple(field for field in fields if field != 'log_period_ms')
         run = getattr(self.args, 'contact_attitude_run', None)
         if run in (2, 3):
             required.update({
