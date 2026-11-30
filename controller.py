@@ -1848,7 +1848,8 @@ class Controller:
                 handoff_to_high_level(low_level, commander, 'land', height, dt,
                                       dry_run=handoff_dry_run)
                 logger.info(f"Landing duration: {dt} seconds")
-                time.sleep(dt + 1)
+                # Give Vicon landing three extra seconds before motor shutdown.
+                time.sleep(dt + (4 if self.args.vicon else 1))
                 commander.stop()
             except HandoffError:
                 logger.exception('HLC handoff failed; using streamed low-level descent')
@@ -1918,13 +1919,14 @@ class Controller:
     def _land_with_low_level(self, commander, x, y, z, height, duration):
         """Bounded fallback when the HLC cannot acknowledge a landing plan.
 
-        Keep sending at 50 Hz, including the settling second. Never notify or
+        Keep sending at 50 Hz, including the settling time. Never notify or
         wait for a high-level trajectory in this path. Link/send failures still
         propagate: successful host execution is not proof of physical landing.
         """
         position_valid = all(v is not None and math.isfinite(v) for v in (x, y, z))
         start_z = float(z) if z is not None and math.isfinite(z) else float(self.args.takeoff_altitude)
         duration = max(float(duration), 2.0)
+        settling_time = 4.0 if getattr(self.args, 'vicon', False) else 1.0
         started = time.monotonic()
         while True:
             elapsed = time.monotonic() - started
@@ -1933,7 +1935,7 @@ class Controller:
                 commander.send_position_setpoint(x, y, z_command, self.args.init_yaw)
             else:
                 commander.send_zdistance_setpoint(0.0, 0.0, 0.0, z_command)
-            if elapsed >= duration + 1.0:
+            if elapsed >= duration + settling_time:
                 break
             time.sleep(0.02)
         commander.send_stop_setpoint()
@@ -1980,7 +1982,7 @@ class Controller:
         if self.flying:
             dt = z * 6
             self.cf.high_level_commander.land(0.12, dt)
-            time.sleep(dt + 1)
+            time.sleep(dt + (4 if getattr(self.args, 'vicon', False) else 1))
             self.cf.high_level_commander.stop()
             self.flying = False
         # Brief pause between iterations so the drone can fully settle.
