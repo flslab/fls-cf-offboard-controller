@@ -64,6 +64,9 @@ setup_logging()
 
 logger = logging.getLogger(__name__)
 IMU_VALIDATION_SWARM_API = 2
+# Controller safety limits in m/s; mission YAML cannot override these.
+MAX_VICON_TAKEOFF_SPEED = 0.25
+MAX_TRACKER_TAKEOFF_SPEED = 0.25
 
 pos_update_time_log = []
 pos_update_profile_log = []
@@ -1591,12 +1594,16 @@ class Controller:
             self.log_manager.start()
 
         takeoff_speed = (self.mission or {}).get("takeoff_speed", 0.5)
-        logger.info(f"Taking off to {self.args.takeoff_altitude}m at {takeoff_speed}m/s ...")
+        if not math.isfinite(takeoff_speed) or takeoff_speed <= 0:
+            raise ValueError("takeoff speed must be positive")
         if (getattr(self, "tracker", None)
                 and not getattr(self.args, "save_tracker", False)):
             self._takeoff_with_localizer(takeoff_speed)
             return
 
+        if getattr(self.args, 'vicon', False):
+            takeoff_speed = min(takeoff_speed, MAX_VICON_TAKEOFF_SPEED)
+        logger.info(f"Taking off to {self.args.takeoff_altitude}m at {takeoff_speed}m/s ...")
         if getattr(self, '_imu_validation_capture', None) is not None:
             self._imu_validation_capture.wait_until_fly_ready()
         self.flying = True
@@ -1684,6 +1691,7 @@ class Controller:
             [LocalizerState.HYPERGRID_TRACKING], self.args.localizer_timeout)
         self._set_marker_grid_mode(hypergrid.mygrid_request)
         if self.args.takeoff_altitude > threshold + 1e-3:
+            speed = min(speed, MAX_TRACKER_TAKEOFF_SPEED)
             duration = max(0.5, (self.args.takeoff_altitude - threshold) / speed)
             self.hl_commander.go_to(
                 x, y, self.args.takeoff_altitude, yaw, duration, relative=False)
@@ -1906,7 +1914,10 @@ class Controller:
             return
         logger.info(f"[Recap] Taking off to {self.args.takeoff_altitude}m ...")
         self.flying = True
-        t = self.args.takeoff_altitude * 2
+        speed = 0.5
+        if getattr(self.args, 'vicon', False):
+            speed = min(speed, MAX_VICON_TAKEOFF_SPEED)
+        t = self.args.takeoff_altitude / speed
         self.cf.high_level_commander.takeoff(
             self.args.takeoff_altitude, t, yaw=self.args.init_yaw)
         self._safe_sleep(t + 1)
