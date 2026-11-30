@@ -65,7 +65,7 @@ setup_logging()
 logger = logging.getLogger(__name__)
 IMU_VALIDATION_SWARM_API = 2
 # Controller safety limits in m/s; mission YAML cannot override these.
-MAX_VICON_TAKEOFF_SPEED = 0.25
+MAX_VICON_TAKEOFF_SPEED = 0.5
 VICON_INITIAL_TAKEOFF_HEIGHT = 1.0
 VICON_INITIAL_TAKEOFF_SPEED = 0.5
 MAX_TRACKER_TAKEOFF_SPEED = 0.25
