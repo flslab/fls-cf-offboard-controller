@@ -526,7 +526,9 @@ def run_level_coast(owner, config):
             motion_position=motion_position, motion_velocity=motion_velocity,
             timestamp=state['time'], motion_time=motion_time, height=nominal[2],
             incoming_rp_deg=incoming, allow_hold=allow_hold, goal_m=impulse_capture_goal,
-            settle_before_hold=settle_before_estimator_restore and not handoff_restore_requested)
+            settle_before_hold=settle_before_estimator_restore and not handoff_restore_requested,
+            push_direction_xy=(cycle.interaction_direction_xy
+                               if settle_before_estimator_restore else None))
         owner.check_interaction_boundary(target)
         return target, capture_status
 

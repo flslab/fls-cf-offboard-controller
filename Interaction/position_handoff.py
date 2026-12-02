@@ -112,6 +112,7 @@ class PositionHandoff:
     def reset(self):
         self.started = self.last_time = self.last_motion_time = None
         self.anchor = self.goal = self.last_motion_velocity = self.initial_acceleration = None
+        self.cross_axis = self.cross_target = None
         self.acceleration = np.zeros(2)
         self.measured_acceleration = np.zeros(2)
         self.settled_since = None
@@ -123,7 +124,8 @@ class PositionHandoff:
 
     def update(self, *, position, velocity, attitude_rpy, angular_velocity,
                motion_position, motion_velocity, timestamp, motion_time, height,
-               incoming_rp_deg=None, allow_hold=True, goal_m=None, settle_before_hold=False):
+               incoming_rp_deg=None, allow_hold=True, goal_m=None, settle_before_hold=False,
+               push_direction_xy=None):
         vectors = [np.asarray(x, dtype=float) for x in
                    (position, velocity, attitude_rpy, angular_velocity, motion_position, motion_velocity)]
         if any(x.shape != (3,) or not np.isfinite(x).all() for x in vectors):
@@ -143,6 +145,13 @@ class PositionHandoff:
                 if goal.shape != (3,) or not np.isfinite(goal).all():
                     raise ValueError('Position handoff goal requires finite XYZ')
                 self.goal = goal.copy()
+            elif push_direction_xy is not None:
+                direction = np.asarray(push_direction_xy, dtype=float)
+                if (direction.shape != (2,) or not np.isfinite(direction).all()
+                        or not np.isclose(np.linalg.norm(direction), 1.)):
+                    raise ValueError('Position handoff requires a unit XY push direction')
+                self.cross_axis = np.array([-direction[1], direction[0]])
+                self.cross_target = float(np.dot(self.cross_axis, mp[:2]))
             rp = np.asarray(incoming_rp_deg, dtype=float)
             if rp.shape != (2,) or not np.isfinite(rp).all():
                 raise ValueError('Position handoff requires the outgoing roll/pitch command')
@@ -170,8 +179,18 @@ class PositionHandoff:
             self.last_motion_velocity = mv[:2].copy()
         reference = self.goal if self.goal is not None else self.anchor
         position_error = np.zeros(2) if reference is None else reference[:2]-mp[:2]
-        error_body = self.kp*(rotation @ position_error) - rotation @ mv[:2]
-        desired = rotation.T @ (decay*error_body)
+        cross_error = (None if self.cross_axis is None else
+                       self.cross_target - float(np.dot(self.cross_axis, mp[:2])))
+        cross_only = reference is None and cross_error is not None
+        if cross_only:
+            position_error = self.cross_axis * cross_error
+        position_accel_body = decay*self.kp*(rotation @ position_error)
+        if cross_only:
+            # Unequal body-axis gains must not turn a lateral error into a
+            # command to return along the push direction.
+            cross_body = rotation @ self.cross_axis
+            position_accel_body = cross_body * np.dot(cross_body, position_accel_body)
+        desired = rotation.T @ (position_accel_body - decay*(rotation @ mv[:2]))
         if self.goal is not None:
             # A moderate, critically damped correction keeps the jerk limiter
             # from turning a small endpoint error into repeated overshoot.
@@ -189,10 +208,17 @@ class PositionHandoff:
         if norm > limit and norm > 0:
             change *= limit/norm
         self.acceleration += change
+        correction_body = (rotation @ self.acceleration)/decay
+        nominal_pr_deg = -self.kv*correction_body
+        tilt_error_deg = np.degrees(rpy[:2])
+        if self.cross_axis is not None:
+            # A stationary craft can need a small trim to hold position.
+            # The acceleration and angular-rate limits still apply.
+            tilt_error_deg -= nominal_pr_deg[::-1]
         stable = ((allow_hold or settle_before_hold) and fraction == 1.
             and np.linalg.norm(mv[:2]) <= self.options['settle_speed_m_s']
             and (reference is None or np.linalg.norm(position_error) <= .025)
-            and np.linalg.norm(np.degrees(rpy[:2])) <= self.options['settle_tilt_deg']
+            and np.linalg.norm(tilt_error_deg) <= self.options['settle_tilt_deg']
             and np.linalg.norm(np.degrees(rates[:2])) <= self.options['settle_rate_deg_s']
             and np.linalg.norm(self.measured_acceleration) <= self.options['settle_acceleration_m_s2']
             and np.linalg.norm(self.acceleration) <= self.options['settle_acceleration_m_s2'])
@@ -202,7 +228,7 @@ class PositionHandoff:
                     self.settled_since = motion_time
                 if motion_time-self.settled_since >= self.options['settle_dwell_s']:
                     if self.anchor is None:
-                        anchor_xy = mp[:2] if self.goal is None else self.goal[:2]
+                        anchor_xy = mp[:2]+position_error if self.goal is None else self.goal[:2]
                         self.anchor = np.array([*anchor_xy, height])
                     # An initial Vicon dwell can latch the anchor on estimator 3.
                     # A fresh dwell after the switch must confirm the same anchor.
@@ -212,7 +238,6 @@ class PositionHandoff:
         # Inverting BOTH P loops makes the effective velocity error independent
         # of the FC's velocity bias. A jump in that bias changes the temporary
         # packet offset, not the desired acceleration or the physical anchor.
-        correction_body = (rotation @ self.acceleration)/decay
         desired_body_velocity = rotation @ v[:2] + correction_body
         if np.any(np.abs(desired_body_velocity) > self.velocity_limit):
             raise ValueError('Position handoff exceeds confirmed FC velocity limits')
@@ -230,8 +255,11 @@ class PositionHandoff:
             'position_handoff_measured_acceleration_m_s2': self.measured_acceleration.tolist(),
             'position_handoff_velocity_bias_m_s': (v[:2]-mv[:2]).tolist(),
             'position_handoff_command_m': target.tolist(),
-            'position_handoff_nominal_pitch_roll_deg': (-self.kv*correction_body).tolist(),
+            'position_handoff_nominal_pitch_roll_deg': nominal_pr_deg.tolist(),
             'position_handoff_motion_position_m': mp.tolist(),
             'position_handoff_motion_velocity_m_s': mv.tolist(),
             'position_handoff_motion_time': motion_time}
+        if cross_error is not None:
+            status['position_handoff_cross_error_m'] = cross_error
+            status['position_handoff_tilt_error_deg'] = tilt_error_deg.tolist()
         return target, status

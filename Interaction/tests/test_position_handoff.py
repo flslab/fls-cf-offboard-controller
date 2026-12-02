@@ -101,6 +101,35 @@ class PositionHandoffTests(unittest.TestCase):
             self.update(h,k*.01,mv=((.019 if k%2 else -.019),0,0))
         self.assertFalse(h.complete)
 
+    def test_handoff_holds_cross_position_and_settles_with_matching_hover_tilt(self):
+        handoff = PositionHandoff(parameters(), {}, {})
+        push = np.array([.6, .8])
+        cross = np.array([-.8, .6])
+        entry_xy = np.array([-.10, .20])
+        forward_displacement = .06
+        observed_xy = entry_xy + forward_displacement*push + .012*cross
+        nominal_rp_deg = np.zeros(2)
+
+        for k in range(65):
+            pos = np.array([*(entry_xy if k == 0 else observed_xy), 1.])
+            _, status = handoff.update(
+                position=pos, velocity=np.zeros(3),
+                attitude_rpy=[*np.radians(nominal_rp_deg), .7], angular_velocity=np.zeros(3),
+                motion_position=pos, motion_velocity=np.zeros(3),
+                timestamp=k*.01, motion_time=k*.01, height=1., incoming_rp_deg=(0., 0.),
+                allow_hold=False, settle_before_hold=True, push_direction_xy=push,
+            )
+            nominal_rp_deg = np.array(status['position_handoff_nominal_pitch_roll_deg'][::-1])
+            acceleration = np.array(status['position_handoff_acceleration_m_s2'])
+            if handoff.anchor is None:
+                self.assertAlmostEqual(float(np.dot(acceleration, push)), 0., places=10)
+
+        self.assertLess(float(np.dot(acceleration, cross)), 0.)
+        self.assertGreater(np.linalg.norm(nominal_rp_deg), .5)
+        self.assertAlmostEqual(status['position_handoff_cross_error_m'], -.012)
+        self.assertFalse(handoff.complete)  # Estimator 2 must still be confirmed.
+        np.testing.assert_allclose(handoff.anchor, [*(entry_xy + forward_displacement*push), 1.])
+
     def test_duplicate_vicon_does_not_satisfy_dwell_and_bad_samples_abort(self):
         h=PositionHandoff(parameters(), {}, {})
         for k in range(30):self.update(h,k*.01)

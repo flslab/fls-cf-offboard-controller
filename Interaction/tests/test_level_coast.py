@@ -444,6 +444,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                             pressed_fn=lambda t:.08<=t<.16,
                             velocity_fn=lambda t:[.12 if .08<=t<.16 else .055 if t>=.3 else 0.,0.,0.],
                             vicon_velocity_fn=lambda t:[.12 if .08<=t<.27 else 0.,0.,0.],
+                            position_fn=lambda t:[.12*max(0., min(t,.27)-.08),0.,1.],
                             estimator_delay_s=.02)
                         capture=next(p for p in phases if p['phase']=='capture')
                         complete=next(p for p in phases if p['previous']=='capture' and p['phase']=='ready')
@@ -474,6 +475,7 @@ class LevelCoastLoopTests(unittest.TestCase):
             duration=1.5, handoff_options={}, grace_start='release',
             pressed_fn=lambda t: .08 <= t < .16, speed_fn=lambda t: vicon_velocity(t)[0],
             vicon_velocity_fn=vicon_velocity, estimator_switch_at='detect',
+            position_fn=lambda t: [.12*max(0., min(t,motion_stops_at)-.08), 0., 1.],
             estimator_delay_s=estimator_delay,
         )
         capture = next(p for p in phases if p['phase'] == 'capture')
@@ -500,7 +502,8 @@ class LevelCoastLoopTests(unittest.TestCase):
                 command_mode='position',handoff_options={},duration=1.4,
                 grace_start='release',grace_time=.03,
                 pressed_fn=lambda t:.08<=t<.16 or .4<=t<.48,
-                speed_fn=lambda t:.12 if .08<=t<.27 or .4<=t<.59 else 0.)
+                speed_fn=lambda t:.12 if .08<=t<.27 or .4<=t<.59 else 0.,
+                position_fn=lambda t:[.12*(max(0., min(t,.27)-.08)+max(0., min(t,.59)-.4)),0.,1.])
             self.assertTrue(any(p['previous']=='capture' and p['phase']=='contact' for p in phases))
             starts=[c for c in control._log_event.call_args_list if c.args[0]=='Level Coast Position Capture Started']
             self.assertEqual(len(starts),2)
@@ -625,6 +628,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                     duplicate_times=(.68,),
                     pressed_fn=lambda t: .1 <= t < .2,
                     speed_fn=lambda t: .12 if .1 <= t < .3 else 0.,
+                    position_fn=lambda t: [.12*max(0., min(t,.3)-.1), 0., 1.],
                     force_config={'force_estimator': 'specific_force'})
                 refreshed = [c.args[1] for c in control._log_event.call_args_list
                     if c.args[0] == 'Level Coast Capture Refreshed During IMU Wait']
@@ -935,7 +939,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                      sensor_present=True, sensor_fresh=True, command_mode='orientation',
                      position_options=None, coast_command_mode=None, duplicate_times=(),
                      velocity_fn=None, force_direction_fn=None, record_potentiometer=False,
-                     vicon_velocity_fn=None, scurve_completion_s=.12, estimator_delay_s=0.,
+                     vicon_velocity_fn=None, position_fn=None, scurve_completion_s=.12, estimator_delay_s=0.,
                      curve_fault=None, estimator_switch_at=None, force_config=None,
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
@@ -1114,8 +1118,11 @@ class LevelCoastLoopTests(unittest.TestCase):
             speed = .12 if .08 <= t < .3 or .52 <= t < .66 else .02 if t >= .3 else 0.
             if speed_fn is not None:
                 speed = speed_fn(t)
+            position = np.asarray(position_fn(t) if position_fn else [t/10, 0., 1.], dtype=float)
+            if fault == 'boundary' and t >= .2:
+                position[0] = 2.
             return dict(time=1000.+t-(.2 if fault == 'state' and t >= .2 else 0),
-                position=np.array([2. if fault == 'boundary' and t >= .2 else t/10, 0., 1.]),
+                position=position,
                 velocity=np.asarray(velocity_fn(t) if velocity_fn else [speed, 0., 0.], dtype=float),
                 attitude_rpy=np.array([0., 0., np.radians(yaw_fn(t) if yaw_fn else 0.)]),
                 angular_velocity=np.array([0., 0., np.radians(yaw_rate_fn(t) if yaw_rate_fn else 0.)]),
