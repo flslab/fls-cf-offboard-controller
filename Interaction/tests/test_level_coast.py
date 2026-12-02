@@ -462,6 +462,38 @@ class LevelCoastLoopTests(unittest.TestCase):
                             restore=next(t for t,v in control.curve_clock['requests'] if v==2 and t>=capture['elapsed_s']-1e-6)
                             self.assertGreaterEqual(restore,commands[first][0])
 
+    def test_position_scurve_waits_for_vicon_settle_before_restoring_estimator(self):
+        motion_stops_at = .55
+        estimator_delay = .02
+
+        def vicon_velocity(t):
+            return [.12 if .08 <= t < motion_stops_at else 0., 0., 0.]
+
+        control, commands, phases, _ = self.run_scenario(
+            'model', command_mode='position', coast_command_mode='scurve',
+            duration=1.5, handoff_options={}, grace_start='release',
+            pressed_fn=lambda t: .08 <= t < .16, speed_fn=lambda t: vicon_velocity(t)[0],
+            vicon_velocity_fn=vicon_velocity, estimator_switch_at='detect',
+            estimator_delay_s=estimator_delay,
+        )
+        capture = next(p for p in phases if p['phase'] == 'capture')
+        restore = next(t for t, estimator in control.curve_clock['requests'] if estimator == 2)
+        complete = next(p for p in phases if p['previous'] == 'capture' and p['phase'] == 'ready')
+        self.assertLess(capture['elapsed_s'], motion_stops_at)
+        self.assertGreaterEqual(restore + 1e-6, motion_stops_at + .10)
+        self.assertGreaterEqual(complete['elapsed_s'] + 1e-6, restore + estimator_delay + .20)
+        capture_commands = [
+            estimator for (t, name, _), estimator in zip(commands, control.command_estimators)
+            if capture['elapsed_s'] - 1e-6 <= t <= restore and name == 'send_position_setpoint'
+        ]
+        self.assertTrue(capture_commands)
+        self.assertEqual(set(capture_commands), {3})
+        events = [call.args for call in control._log_event.call_args_list]
+        before_switch = next(d for _, d in events
+                             if d.get('reason') == 'position_capture_settled_on_estimator_3')
+        after_switch = next(d for name, d in events if name == 'Level Coast Position Capture Completed')
+        self.assertEqual(after_switch['position_handoff_anchor_m'], before_switch['hold_position_m'])
+
     def test_new_contact_preempts_capture_and_discards_anchor_for_every_coast(self):
         for coast in ('position','orientation','scurve'):
             control,commands,phases,_=self.run_scenario(coast_command_mode=coast,

@@ -412,6 +412,10 @@ def run_level_coast(owner, config):
         IMPULSE_MAX_SAMPLE_GAP_S, ImpulseStop, configuration as impulse_stop_configuration,
     )
     impulse_options = impulse_stop_configuration(owner.mission)
+    settle_before_estimator_restore = (
+        switch_estimators and handoff_enabled and options['command_mode'] == 'position'
+        and impulse_options is None
+    )
     impulse_stop = ImpulseStop(impulse_options, IMPULSE_MAX_SAMPLE_GAP_S) if impulse_options is not None else None
     impulse_release_sample = None
     impulse_capture_goal = None
@@ -521,11 +525,13 @@ def run_level_coast(owner, config):
             attitude_rpy=state['attitude_rpy'], angular_velocity=state['angular_velocity'],
             motion_position=motion_position, motion_velocity=motion_velocity,
             timestamp=state['time'], motion_time=motion_time, height=nominal[2],
-            incoming_rp_deg=incoming, allow_hold=allow_hold, goal_m=impulse_capture_goal)
+            incoming_rp_deg=incoming, allow_hold=allow_hold, goal_m=impulse_capture_goal,
+            settle_before_hold=settle_before_estimator_restore and not handoff_restore_requested)
         owner.check_interaction_boundary(target)
         return target, capture_status
 
     def send():
+        nonlocal handoff_restore_requested
         if firmware_position_capture or (curve is not None and curve.active):
             # An LL packet would stop the firmware's curve/terminal hold.
             return
@@ -536,6 +542,21 @@ def run_level_coast(owner, config):
                 raise StaleLocalizationError('Position capture/hover state is stale at command send')
         if command_mode in ('position_follow', 'position_capture') or (handoff is not None and handoff.active):
             owner.lo_commander.send_position_setpoint(*position_command, yaw)
+            if (handoff is not None and handoff.active and switch_estimators
+                    and selector is not None and not handoff_restore_requested
+                    and (not settle_before_estimator_restore or handoff.anchor is not None)):
+                # Send the compensated setpoint before requesting a new state view.
+                details = {'requested_estimator': 2, 'reason': 'position_capture_active'}
+                if settle_before_estimator_restore:
+                    owner.check_interaction_boundary(handoff.anchor)
+                    details.update(
+                        reason='position_capture_settled_on_estimator_3',
+                        hold_position_m=handoff.anchor.tolist(),
+                        vicon_motion_time=handoff.last_motion_time,
+                    )
+                selector.request(False, time.monotonic())
+                handoff_restore_requested = True
+                owner._log_event('Level Coast Estimator Changed', details)
         elif command_mode == 'firmware_push_render':
             send_push_force(owner.cf, cycle.interaction_direction_xy, nominal[2])
         elif command_mode == 'level_zdistance':
@@ -1012,16 +1033,6 @@ def run_level_coast(owner, config):
             if released:
                 detection_was_enabled = False  # Also rearm when grace is zero.
             send()
-            if (handoff is not None and handoff.active and switch_estimators
-                    and selector is not None
-                    and not handoff_restore_requested):
-                # The compensated position stream owns control before changing
-                # the FC state view. Keep regenerating offsets from fresh state
-                # throughout the asynchronous switch and subsequent hover.
-                selector.request(False, sample_now)
-                handoff_restore_requested = True
-                owner._log_event('Level Coast Estimator Changed', {
-                    'requested_estimator': 2, 'reason': 'position_capture_active'})
             owner.log_manager.add_log_entry('wrench_observer', {
                 'time': now, 'behavior': 'level_coast', 'phase': cycle.phase,
                 'state_time': state['time'], 'position_m': state['position'].tolist(),

@@ -123,7 +123,7 @@ class PositionHandoff:
 
     def update(self, *, position, velocity, attitude_rpy, angular_velocity,
                motion_position, motion_velocity, timestamp, motion_time, height,
-               incoming_rp_deg=None, allow_hold=True, goal_m=None):
+               incoming_rp_deg=None, allow_hold=True, goal_m=None, settle_before_hold=False):
         vectors = [np.asarray(x, dtype=float) for x in
                    (position, velocity, attitude_rpy, angular_velocity, motion_position, motion_velocity)]
         if any(x.shape != (3,) or not np.isfinite(x).all() for x in vectors):
@@ -189,9 +189,9 @@ class PositionHandoff:
         if norm > limit and norm > 0:
             change *= limit/norm
         self.acceleration += change
-        stable = (allow_hold and fraction == 1.
+        stable = ((allow_hold or settle_before_hold) and fraction == 1.
             and np.linalg.norm(mv[:2]) <= self.options['settle_speed_m_s']
-            and (self.goal is None or np.linalg.norm(position_error) <= .025)
+            and (reference is None or np.linalg.norm(position_error) <= .025)
             and np.linalg.norm(np.degrees(rpy[:2])) <= self.options['settle_tilt_deg']
             and np.linalg.norm(np.degrees(rates[:2])) <= self.options['settle_rate_deg_s']
             and np.linalg.norm(self.measured_acceleration) <= self.options['settle_acceleration_m_s2']
@@ -201,9 +201,12 @@ class PositionHandoff:
                 if self.settled_since is None:
                     self.settled_since = motion_time
                 if motion_time-self.settled_since >= self.options['settle_dwell_s']:
-                    anchor_xy = mp[:2] if self.goal is None else self.goal[:2]
-                    self.anchor = np.array([*anchor_xy, height])
-                    self.complete = True
+                    if self.anchor is None:
+                        anchor_xy = mp[:2] if self.goal is None else self.goal[:2]
+                        self.anchor = np.array([*anchor_xy, height])
+                    # An initial Vicon dwell can latch the anchor on estimator 3.
+                    # A fresh dwell after the switch must confirm the same anchor.
+                    self.complete = allow_hold
             elif not stable:
                 self.settled_since = None
         # Inverting BOTH P loops makes the effective velocity error independent
