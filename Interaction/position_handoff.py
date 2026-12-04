@@ -15,6 +15,8 @@ DEFAULTS = {
     'enabled': True,
     'transition_s': .25,
     'max_jerk_m_s3': 2.0,
+    'scurve_brake_release_s': .08,
+    'scurve_brake_release_max_jerk_m_s3': 4.0,
     'settle_speed_m_s': .02,
     'settle_tilt_deg': .5,
     'settle_rate_deg_s': 5.0,
@@ -108,18 +110,24 @@ def incoming_attitude_command(log_manager, state_time, now, max_age,
     return rp
 
 
+def _quintic_blend(fraction):
+    return fraction**3 * (10 - 15*fraction + 6*fraction*fraction)
+
+
 class PositionHandoff:
-    def __init__(self, parameters, position_options, options):
+    def __init__(self, parameters, position_options, options, *, scurve_brake_release=False):
         pid = PositionVelocityFollower(parameters, position_options)
         self.kp, self.kv, self.velocity_limit = pid.kp, pid.kv, pid.velocity_limit
         self.position_options = pid.options
         self.options = validate_position_handoff(options)
+        self.scurve_brake_release = scurve_brake_release
         self.reset()
 
     def reset(self):
         self.started = self.last_time = self.last_motion_time = None
         self.anchor = self.goal = self.last_motion_velocity = self.initial_acceleration = None
         self.cross_axis = self.cross_target = None
+        self.brake_release_axis = None
         self.acceleration = np.zeros(2)
         self.measured_acceleration = np.zeros(2)
         self.settled_since = None
@@ -134,6 +142,27 @@ class PositionHandoff:
         limit = self.position_options['max_brake_acceleration_m_s2']
         if acceleration > limit + 1e-9:
             raise PositionHandoffEnvelopeExceeded(acceleration, limit)
+
+    def _unwind_scurve_brake(self, change, desired, elapsed, dt):
+        axis = self.brake_release_axis
+        current_along = float(self.acceleration @ axis)
+        if current_along >= 0.:
+            return change
+        duration = min(self.options['transition_s'], self.options['scurve_brake_release_s'])
+        blend = _quintic_blend(min(1., elapsed/duration))
+        initial_along = float(self.initial_acceleration @ axis)
+        faster_target = min(0., (1-blend)*initial_along + blend*float(desired @ axis))
+
+        # Keep the ordinary lateral slew. Only the component that removes
+        # inherited braking can use the larger combined jerk budget.
+        normal_along = float(change @ axis)
+        lateral_change = change - normal_along*axis
+        release_jerk = max(self.options['max_jerk_m_s3'],
+                           self.options['scurve_brake_release_max_jerk_m_s3'])
+        release_step = math.sqrt(max(0., (release_jerk*dt)**2
+                                     - float(lateral_change @ lateral_change)))
+        faster_along = min(faster_target-current_along, release_step)
+        return change + max(0., faster_along-normal_along)*axis
 
     def update(self, *, position, velocity, attitude_rpy, angular_velocity,
                motion_position, motion_velocity, timestamp, motion_time, height,
@@ -153,6 +182,7 @@ class PositionHandoff:
         decay = 9.81 * np.radians(self.kv)
         max_accel = self.position_options['max_brake_acceleration_m_s2']
         if not self.active:
+            direction = None
             if goal_m is not None:
                 goal = np.asarray(goal_m, dtype=float)
                 if goal.shape != (3,) or not np.isfinite(goal).all():
@@ -170,6 +200,9 @@ class PositionHandoff:
                 raise ValueError('Position handoff requires the outgoing roll/pitch command')
             self.check_incoming_command(rp)
             self.initial_acceleration = rotation.T @ (-9.81 * np.radians(rp[::-1]))
+            if (self.scurve_brake_release and direction is not None
+                    and self.initial_acceleration @ direction < 0.):
+                self.brake_release_axis = direction.copy()
             self.acceleration = self.initial_acceleration.copy()
             self.started = timestamp
             self.last_motion_time = motion_time
@@ -212,13 +245,15 @@ class PositionHandoff:
         if norm > max_accel:
             desired *= max_accel/norm
         fraction = min(1., elapsed/self.options['transition_s'])
-        blend = fraction**3*(10-15*fraction+6*fraction*fraction)
-        desired = (1-blend)*self.initial_acceleration + blend*desired
-        change = desired-self.acceleration
+        blend = _quintic_blend(fraction)
+        blended = (1-blend)*self.initial_acceleration + blend*desired
+        change = blended-self.acceleration
         limit = self.options['max_jerk_m_s3']*dt
         norm = np.linalg.norm(change)
         if norm > limit and norm > 0:
             change *= limit/norm
+        if self.brake_release_axis is not None and fraction < 1.:
+            change = self._unwind_scurve_brake(change, desired, elapsed, dt)
         self.acceleration += change
         correction_body = (rotation @ self.acceleration)/decay
         nominal_pr_deg = -self.kv*correction_body

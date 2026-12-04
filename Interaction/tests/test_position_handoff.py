@@ -130,6 +130,50 @@ class PositionHandoffTests(unittest.TestCase):
         self.assertFalse(handoff.complete)  # Estimator 2 must still be confirmed.
         np.testing.assert_allclose(handoff.anchor, [*(entry_xy + forward_displacement*push), 1.])
 
+    def test_scurve_unwinds_inherited_braking_with_a_longitudinal_jerk_budget(self):
+        push = np.array([.6, .8])
+        cross = np.array([-.8, .6])
+        yaw = .7
+        rotation = np.array([[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]])
+        initial = -.65*push + .2*cross
+        incoming = np.degrees(-(rotation @ initial)[::-1]/9.81)
+        position = np.array([0., 0., 1.])
+        velocity = np.array([*(.05*push + .02*cross), 0.])
+        dt = .01
+
+        for inherited, command in ((initial, incoming), (-initial, -incoming)):
+            with self.subTest(inherited=inherited):
+                ordinary = PositionHandoff(parameters(), {}, {})
+                released = PositionHandoff(parameters(), {}, {}, scurve_brake_release=True)
+                previous = inherited
+                accelerated_release = False
+                for i in range(40):
+                    state = dict(
+                        position=position, velocity=velocity, attitude_rpy=(0., 0., yaw),
+                        angular_velocity=np.zeros(3), motion_position=position,
+                        motion_velocity=velocity, timestamp=i*dt, motion_time=i*dt,
+                        height=1., incoming_rp_deg=command, allow_hold=False, push_direction_xy=push,
+                    )
+                    _, baseline = ordinary.update(**state)
+                    _, faster = released.update(**state)
+                    acceleration = np.array(faster['position_handoff_acceleration_m_s2'])
+                    step = acceleration-previous
+                    limit = .04 if i*dt < .25 else .02
+                    self.assertLessEqual(np.linalg.norm(step), limit + 1e-12)
+                    self.assertLessEqual(abs(step @ cross), .02 + 1e-12)
+                    self.assertLessEqual(np.linalg.norm(acceleration), .8 + 1e-12)
+                    if i == 0:
+                        np.testing.assert_allclose(faster['position_handoff_nominal_pitch_roll_deg'],
+                                                   command[::-1], atol=1e-12)
+                    if np.linalg.norm(step) > .02 + 1e-12:
+                        accelerated_release = True
+                        self.assertGreater(step @ push, 0.)
+                        self.assertLessEqual(acceleration @ push, 0.)
+                    if inherited @ push > 0.:
+                        np.testing.assert_allclose(acceleration, baseline['position_handoff_acceleration_m_s2'])
+                    previous = acceleration
+                self.assertEqual(accelerated_release, bool(inherited @ push < 0.))
+
     def test_duplicate_vicon_does_not_satisfy_dwell_and_bad_samples_abort(self):
         h=PositionHandoff(parameters(), {}, {})
         for k in range(30):self.update(h,k*.01)

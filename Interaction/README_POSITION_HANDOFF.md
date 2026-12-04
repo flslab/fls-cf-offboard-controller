@@ -107,6 +107,8 @@ Omission uses these defaults.
 | `enabled` | `true` | Common capture/compensated hover for all coasting modes |
 | `transition_s` | 0.25 s | Quintic blend from outgoing acceleration |
 | `max_jerk_m_s3` | 2.0 m/s³ | Nominal acceleration slew limit |
+| `scurve_brake_release_s` | 0.08 s | Blend time for shedding inherited S-curve braking along the push |
+| `scurve_brake_release_max_jerk_m_s3` | 4.0 m/s³ | Combined slew limit during the faster release of inherited braking |
 | `settle_speed_m_s` | 0.02 m/s | Full XY Vicon speed gate |
 | `settle_tilt_deg` | 0.5° | Roll/pitch vector norm gate |
 | `settle_rate_deg_s` | 5°/s | Roll/pitch rate norm gate |
@@ -120,6 +122,11 @@ Omission uses these defaults.
 
 The existing `position_control.max_brake_acceleration_m_s2` (0.8 m/s²) and
 `position_control.max_offset_m` (0.6 m) also constrain capture.
+When S-curve position capture settles on estimator 3 before restoration, the
+first position packet matches the outgoing roll/pitch command. During the
+blend, inherited acceleration against the push can approach zero faster.
+Lateral slew uses the nominal rate. Requests for additional braking or
+acceleration past zero along the push also use the nominal rate.
 `position_control.max_offset_enabled` defaults to `true`. Set it to `false`
 to disable only the offset-distance check in both position following and
 capture; set it back to `true` to restore `max_offset_m` without changing its value.

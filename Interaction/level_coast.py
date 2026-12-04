@@ -442,8 +442,10 @@ def run_level_coast(owner, config):
         if not getattr(position_pid, 'prepared', False):
             raise RuntimeError('position-follow PID was not prepared before takeoff')
         position_follower = PositionVelocityFollower(position_pid.parameters, options['position_control'])
-    handoff = (PositionHandoff(position_pid.parameters, options['position_control'], options['position_handoff'])
-               if handoff_enabled else None)
+    handoff = (PositionHandoff(
+        position_pid.parameters, options['position_control'], options['position_handoff'],
+        scurve_brake_release=scurve_coast and settle_before_estimator_restore,
+    ) if handoff_enabled else None)
     handoff_restore_requested = False
     handoff_restore_ready_since = None
     handoff_command_wait_started = None
