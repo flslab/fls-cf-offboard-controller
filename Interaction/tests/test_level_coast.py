@@ -567,6 +567,65 @@ class LevelCoastLoopTests(unittest.TestCase):
         self.assertGreaterEqual(waited,.10-1e-6)
         self.assertLessEqual(waited,.12)
 
+    def test_scurve_hold_defers_out_of_envelope_capture_without_ending_mission(self):
+        for recovery_s in (.18, None):
+            with self.subTest(recovery_s=recovery_s):
+                timing = {}
+
+                def command(logs, state_time, now, max_age, **kwargs):
+                    t = now - 1000.
+                    timing.setdefault('first', t)
+                    if recovery_s is None or t < timing['first'] + recovery_s - 1e-6:
+                        return [5.2467, .3623]  # Roll/pitch in the failed lb11 handoff.
+                    timing.setdefault('ready', t)
+                    return [0., 0.]
+
+                with patch('Interaction.level_coast.incoming_attitude_command', side_effect=command):
+                    control, commands, phases, _ = self.run_scenario(
+                        coast_command_mode='scurve', command_mode='position',
+                        handoff_options={}, duration=1.2,
+                        pressed_fn=lambda t: .08 <= t < .16,
+                        speed_fn=lambda t: .12 if .08 <= t < .20 else 0.)
+                events = [(call.args[0], call.args[1]) for call in control._log_event.call_args_list]
+                warning, = [data for name, data in events
+                            if name == 'Level Coast Capture Waiting For Attitude Envelope']
+                self.assertTrue(warning['warning_only'])
+                self.assertAlmostEqual(warning['incoming_acceleration_m_s2'], .90, places=2)
+                self.assertEqual(warning['max_brake_acceleration_m_s2'], .8)
+                finish = timing.get('ready', float('inf'))
+                self.assertFalse(any(timing['first'] - 1e-6 <= t < finish - 1e-6
+                                     for t, _, _ in commands))
+                self.assertFalse(any(value == 2 and timing['first'] - 1e-6 <= t < finish - 1e-6
+                                     for t, value in control.curve_clock['requests']))
+                self.assertEqual(sum(name == 'Level Coast Duration Completed' for name, _ in events), 1)
+                captures = [phase for phase in phases if phase['phase'] == 'capture']
+                if recovery_s is None:
+                    self.assertEqual(captures, [])
+                else:
+                    self.assertGreaterEqual(captures[0]['elapsed_s'], finish - 1e-6)
+
+    def test_new_contact_can_preempt_firmware_hold_while_attitude_is_out_of_envelope(self):
+        timing = {}
+
+        def command(logs, state_time, now, max_age, **kwargs):
+            timing.setdefault('first', now - 1000.)
+            return [5.25, .36]
+
+        def pressed(t):
+            return (.08 <= t < .16 or ('first' in timing
+                    and timing['first'] + .02 <= t < timing['first'] + .12))
+
+        with patch('Interaction.level_coast.incoming_attitude_command', side_effect=command):
+            control, commands, phases, _ = self.run_scenario(
+                coast_command_mode='scurve', command_mode='position', handoff_options={},
+                duration=1.2, grace_start='release', grace_time=.02, pressed_fn=pressed,
+                speed_fn=lambda t: .12 if pressed(t) else 0.)
+        contact = next(phase for phase in phases
+                       if phase['previous'] == 'coast' and phase['phase'] == 'contact')
+        self.assertFalse(any(timing['first'] - 1e-6 <= t < contact['elapsed_s'] - 1e-6
+                             for t, _, _ in commands))
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+
     def test_new_contact_preempts_scurve_capture_command_wait(self):
         from Interaction.position_handoff import (
             incoming_attitude_command, FreshAttitudeCommandUnavailable)

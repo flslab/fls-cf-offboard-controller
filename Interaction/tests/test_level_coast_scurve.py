@@ -3,7 +3,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from Interaction.level_coast_scurve import ContactEstimatorSelector, FirmwareSCurveCoast
-from Interaction.post_release_firmware_control_event import FirmwareReleaseRejectedError
+from Interaction.post_release_firmware_control_event import (
+    FirmwareBrakeMonitor, FirmwareReleaseRejectedError,
+)
 from Interaction.tests.test_firmware_parameter_confirmation import AsyncParams
 from Interaction.tests import test_firmware_auto_brake_preflight as preflight
 from Interaction.tests import test_scurve_firmware_preflight as scurve_preflight
@@ -107,6 +109,41 @@ class ContactEstimatorTests(unittest.TestCase):
 
 
 class FirmwareSCurveAdmissionTests(unittest.TestCase):
+    def test_confirmed_hold_remains_monitored_until_pi_takes_over(self):
+        from Interaction.interactions import StaleLocalizationError
+
+        for loss, error, message in (
+                ('stage', RuntimeError, 'left terminal hold'),
+                ('telemetry', StaleLocalizationError, 'status log exceeded bounded grace')):
+            with self.subTest(loss=loss):
+                packet = {'hlCommander.pRelAutoSt': 4, 'hlCommander.pRelReady': 1}
+                owner = SimpleNamespace(mission={'Interaction': {'config': {
+                    'wrench_interaction': {'firmware_auto_brake': {}}}}},
+                    _firmware_brake_status_snapshot=Mock(return_value=(packet, 1001.)),
+                    _check_firmware_brake_monitor_safety=Mock(), _log_event=Mock(),
+                    check_interaction_boundary=Mock())
+                curve = FirmwareSCurveCoast(owner, SimpleNamespace(), defer_estimator_restore=True)
+                curve.active = True
+                curve.started_at = 0.
+                curve.monitor = FirmwareBrakeMonitor(started_monotonic_s=0.,
+                    baseline_receipt_time_s=1000., baseline_timeouts=0)
+                completion = curve.completion = MagicMock()
+                completion.wait.return_value = {'hold_position_m': [0., 0., 1.]}
+                with patch('Interaction.level_coast_scurve.time.time', return_value=1001.) as wall_time:
+                    self.assertTrue(curve.poll(1.))
+                    if loss == 'stage':
+                        packet['hlCommander.pRelAutoSt'] = 2
+                        owner._firmware_brake_status_snapshot.return_value = (packet, 1001.1)
+                        wall_time.return_value = 1001.1
+                        failed_at = 1.1
+                    else:
+                        wall_time.return_value = 1001.9
+                        failed_at = 1.9
+                    with self.assertRaisesRegex(error, message):
+                        curve.poll(failed_at)
+                completion.acknowledge.assert_called_once()
+                self.assertEqual(owner._check_firmware_brake_monitor_safety.call_count, 2)
+
     def attempt(self, reason, detail, *, ack_errno=34, fresh=True):
         packet = {'hlCommander.pRelRejR': reason, 'hlCommander.pRelRejD': detail}
         owner = SimpleNamespace(

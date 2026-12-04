@@ -164,20 +164,20 @@ class FirmwareSCurveCoast:
     def poll(self, now):
         if not self.active:
             return False
+        packet, receipt = self.owner._firmware_brake_status_snapshot()
+        self.owner._check_firmware_brake_monitor_safety(packet)
+        notice = self.hold_notice if self.hold_notice is not None else self.completion.wait(0.)
+        try:
+            result = self.monitor.observe(packet, receipt_time_s=receipt, now_wall_s=time.time(),
+                                          now_monotonic_s=now, notice=notice)
+        except FirmwareBrakeMonitorError as error:
+            from Interaction.interactions import StaleLocalizationError
+            if error.code in ('status_expired', 'readiness_lost'):
+                raise StaleLocalizationError(str(error)) from error
+            raise
+        for name, details in result['events']:
+            self.owner._log_event(name, details)
         if self.hold_notice is None:
-            packet, receipt = self.owner._firmware_brake_status_snapshot()
-            self.owner._check_firmware_brake_monitor_safety(packet)
-            notice = self.completion.wait(0.)
-            try:
-                result = self.monitor.observe(packet, receipt_time_s=receipt, now_wall_s=time.time(),
-                                              now_monotonic_s=now, notice=notice)
-            except FirmwareBrakeMonitorError as error:
-                from Interaction.interactions import StaleLocalizationError
-                if error.code in ('status_expired', 'readiness_lost'):
-                    raise StaleLocalizationError(str(error)) from error
-                raise
-            for name, details in result['events']:
-                self.owner._log_event(name, details)
             if result['hold_confirmed']:
                 self.owner.check_interaction_boundary(notice['hold_position_m'])
                 self.completion.acknowledge()
@@ -191,11 +191,13 @@ class FirmwareSCurveCoast:
                     **notice, 'completion_condition': ('impulse_endpoint_handoff' if endpoint_tracking
                                                        else 'firmware_curve_endpoint'),
                     'velocity_threshold_used': endpoint_tracking})
-                print('[interaction] s-curve done -> position capture' if self.defer_estimator_restore
+                print('[interaction] s-curve done: firmware hold' if self.defer_estimator_restore
                       else '[interaction] s-curve done -> default estimator', flush=True)
             elif now - self.started_at > self.timeout_s:
                 raise RuntimeError(f'S-curve did not report its completed endpoint within {self.timeout_s:g} s')
-        return self.hold_notice is not None and (self.defer_estimator_restore or self.selector.ready(now))
+        elif result['health'] == 'fresh' and packet.get('hlCommander.pRelAutoSt') != 4:
+            raise RuntimeError('S-curve firmware left terminal hold before position handoff')
+        return result['hold_confirmed'] and (self.defer_estimator_restore or self.selector.ready(now))
 
     def cancel(self):
         # The next LL packet takes control and cancels the FC plan. Merely

@@ -74,7 +74,14 @@ def add_handoff_logs(selected, mission):
 
 
 class FreshAttitudeCommandUnavailable(RuntimeError):
-    """No command packet currently meets the unchanged capture seed limits."""
+    """No command packet currently meets the capture seed freshness limits."""
+
+
+class PositionHandoffEnvelopeExceeded(ValueError):
+    def __init__(self, acceleration, limit):
+        self.acceleration = acceleration
+        self.limit = limit
+        super().__init__('Outgoing attitude command exceeds position handoff envelope')
 
 
 def incoming_attitude_command(log_manager, state_time, now, max_age,
@@ -122,6 +129,12 @@ class PositionHandoff:
     def active(self):
         return self.started is not None
 
+    def check_incoming_command(self, roll_pitch_deg):
+        acceleration = 9.81 * math.radians(math.hypot(*roll_pitch_deg))
+        limit = self.position_options['max_brake_acceleration_m_s2']
+        if acceleration > limit + 1e-9:
+            raise PositionHandoffEnvelopeExceeded(acceleration, limit)
+
     def update(self, *, position, velocity, attitude_rpy, angular_velocity,
                motion_position, motion_velocity, timestamp, motion_time, height,
                incoming_rp_deg=None, allow_hold=True, goal_m=None, settle_before_hold=False,
@@ -155,9 +168,8 @@ class PositionHandoff:
             rp = np.asarray(incoming_rp_deg, dtype=float)
             if rp.shape != (2,) or not np.isfinite(rp).all():
                 raise ValueError('Position handoff requires the outgoing roll/pitch command')
+            self.check_incoming_command(rp)
             self.initial_acceleration = rotation.T @ (-9.81 * np.radians(rp[::-1]))
-            if np.linalg.norm(self.initial_acceleration) > max_accel + 1e-9:
-                raise ValueError('Outgoing attitude command exceeds position handoff envelope')
             self.acceleration = self.initial_acceleration.copy()
             self.started = timestamp
             self.last_motion_time = motion_time
