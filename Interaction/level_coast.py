@@ -32,9 +32,8 @@ from Interaction.push_force_rendering import (
 # Keep the fixed position hold during this interval; 0.0 switches immediately.
 DETECTION_TO_ORI_DELAY_S = 0.0
 
-# The FC keeps its confirmed endpoint hold during this bounded, nonblocking
-# wait. Every accepted seed must still meet max_command_age_s (50 ms).
-HANDOFF_COMMAND_WAIT_S = .10
+# Keep the confirmed FC endpoint hold while waiting for synchronized inputs.
+HANDOFF_INPUT_WAIT_S = .10
 
 
 def _number(value, name, *, positive=False):
@@ -395,7 +394,7 @@ def run_level_coast(owner, config):
     # Import lazily: interactions owns the reusable handoff/arming helpers and
     # dispatches here, while this module's state machine stays independently testable.
     from Interaction.interactions import (
-        InitialContactArmingGate, StaleLocalizationError,
+        InitialContactArmingGate, StaleLocalizationError, ViconMotionUnavailable,
         potentiometer_release_direction, reset_pid_integrators_without_ack,
     )
     options = validate_level_coast(
@@ -448,7 +447,7 @@ def run_level_coast(owner, config):
     ) if handoff_enabled else None)
     handoff_restore_requested = False
     handoff_restore_ready_since = None
-    handoff_command_wait_started = None
+    handoff_input_wait_started = None
     handoff_envelope_waiting = False
     calibrated_config = apply_detection_calibration(
         deepcopy(config['wrench_interaction']), owner.drone_id,
@@ -736,13 +735,23 @@ def run_level_coast(owner, config):
                             and (options['coasting_enabled'] or not released)))
             legacy_coast_motion = (options['coasting_enabled'] and not scurve_mode
                                    and cycle.phase in ('contact', 'coast'))
+            vicon_unavailable = None
             if handoff is not None and (cycle.phase in ('coast', 'capture') or handoff.active):
-                motion_position, stop_velocity, vicon_time, vicon_skew = (
-                    owner._vicon_motion_reference_for_onboard_state(
-                        state, max_time_skew_s=options['position_handoff']['max_vicon_skew_s']))
-                stop_reference = {'stop_velocity_source': 'vicon_position_kf',
-                    'stop_velocity_m_s': stop_velocity.tolist(), 'stop_velocity_time': vicon_time,
-                    'stop_velocity_state_skew_s': vicon_skew}
+                try:
+                    motion_position, stop_velocity, vicon_time, vicon_skew = (
+                        owner._vicon_motion_reference_for_onboard_state(
+                            state, max_time_skew_s=options['position_handoff']['max_vicon_skew_s']))
+                except ViconMotionUnavailable as error:
+                    if (curve is None or not curve.active or cycle.phase != 'coast'
+                            or handoff.active or started):
+                        raise
+                    # Firmware owns braking and its localization watchdog.
+                    vicon_unavailable = error
+                    stop_reference['vicon_motion_unavailable'] = str(error)
+                else:
+                    stop_reference = {'stop_velocity_source': 'vicon_position_kf',
+                        'stop_velocity_m_s': stop_velocity.tolist(), 'stop_velocity_time': vicon_time,
+                        'stop_velocity_state_skew_s': vicon_skew}
             elif position_motion or legacy_coast_motion:
                 stop_velocity, vicon_time, vicon_skew = (
                     owner._vicon_velocity_reference_for_onboard_state(
@@ -762,6 +771,8 @@ def run_level_coast(owner, config):
                     and handoff is not None and not handoff.active
                     and cycle.phase == 'coast' and not started):
                 try:
+                    if vicon_unavailable is not None:
+                        raise vicon_unavailable
                     curve_capture_incoming = incoming_attitude_command(
                         owner.log_manager, state['time'], time.time(),
                         options['position_handoff']['max_command_age_s'],
@@ -786,16 +797,20 @@ def run_level_coast(owner, config):
                     # Stay in coast so the FC keeps ownership and contact detection can continue.
                     curve_completed = False
                     curve_capture_incoming = None
-                except FreshAttitudeCommandUnavailable as error:
-                    timeout = .30 if curve.distance_controlled else HANDOFF_COMMAND_WAIT_S
+                except (FreshAttitudeCommandUnavailable, ViconMotionUnavailable) as error:
+                    waiting_for_vicon = isinstance(error, ViconMotionUnavailable)
+                    timeout = (.30 if curve.distance_controlled and not waiting_for_vicon
+                               else HANDOFF_INPUT_WAIT_S)
                     waiting_now = time.monotonic()
-                    if handoff_command_wait_started is None:
-                        handoff_command_wait_started = waiting_now
-                        owner._log_event('Level Coast Capture Waiting For Command', {
+                    if handoff_input_wait_started is None:
+                        handoff_input_wait_started = waiting_now
+                        missing_input = 'Vicon' if waiting_for_vicon else 'Command'
+                        owner._log_event(f'Level Coast Capture Waiting For {missing_input}', {
                             'timeout_s': timeout, 'reason': str(error),
                             'max_command_age_s': options['position_handoff']['max_command_age_s'],
+                            'max_vicon_skew_s': options['position_handoff']['max_vicon_skew_s'],
                             'control_owner': 'firmware_endpoint_hold'})
-                    if waiting_now-handoff_command_wait_started >= timeout:
+                    if waiting_now-handoff_input_wait_started >= timeout:
                         raise
                     # Do not cancel the FC hold, switch estimator, or emit an
                     # LL packet. Retry from freshly checked state next loop.
@@ -803,7 +818,7 @@ def run_level_coast(owner, config):
                     continue
                 else:
                     handoff_envelope_waiting = False
-                handoff_command_wait_started = None
+                handoff_input_wait_started = None
             # Direct hold captures current FC XY instead of a projected endpoint.
             # The firmware curve and estimator-restoration acknowledgement still finish first.
             curve_hold = (curve.hold_notice['hold_position_m']
@@ -891,7 +906,7 @@ def run_level_coast(owner, config):
                 handoff.reset()
                 handoff_restore_requested = False
                 handoff_restore_ready_since = None
-                handoff_command_wait_started = None
+                handoff_input_wait_started = None
                 handoff_envelope_waiting = False
             if (curve is not None and cycle.phase == 'coast' and cycle.level
                     and not curve.active and selector.ready(sample_now)):
@@ -909,6 +924,7 @@ def run_level_coast(owner, config):
                         release_options['impulse_request'] = request
                 accepted = curve.begin(height=nominal[2], release_monotonic_s=time.monotonic(),
                                        sample_id=sensor.get('force_sensor_arduino_time_ms', 0),
+                                       velocity_xy=state['velocity'][:2],
                                        **release_options)
                 if accepted is False:
                     # Waiting for the ACK/rejection log can outlive this loop's

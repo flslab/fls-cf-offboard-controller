@@ -63,6 +63,17 @@ class CalibrationAttitudeResponseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'P_REL_ATT'):
             identify_attitude_response_from_log_records(records, attitude_source='post_release15')
 
+        # Compact S-curve logs can carry both desired angles in the existing
+        # 50 Hz position handoff block.
+        for record in records:
+            if record.get('group') == 'ATT_DES':
+                record['group'] = 'POSITION_HANDOFF'
+        with patch('Interaction.calibration_attitude_response.identify_second_order_axis',
+                   return_value={'usable': True}) as fit:
+            result = identify_attitude_response_from_log_records(records)
+        self.assertTrue(result['usable'])
+        np.testing.assert_array_equal(fit.call_args_list[1].args[1], 6.)
+
     def test_recovers_tilt_to_acceleration_gain(self):
         dt = 0.01
         times = np.arange(0.0, 12.0, dt)

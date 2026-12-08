@@ -2081,7 +2081,7 @@ class WrenchInteractionLoopTests(unittest.TestCase):
             for message in captured.output
         ))
 
-    def test_calibration_forces_shadow_excitation_and_uses_its_duration(self):
+    def test_level_coast_calibration_uses_momentum_and_shadow_excitation(self):
         controller = InteractionsControl.__new__(InteractionsControl)
         controller.drone_id = 'lb11'
         controller.lo_commander = FakeCommander()
@@ -2090,11 +2090,13 @@ class WrenchInteractionLoopTests(unittest.TestCase):
             'Interaction': {
                 'action': 'translation',
                 'config': {
-                    'detection_method': 'momentum_impulse',
+                    'behavior': 'level_coast',
+                    'detection_method': 'model',
                     'duration': 60,
                     'wrench_calibration_file': '/tmp/test-calibration.json',
                     'wrench_interaction': {
                         'state_source': 'onboard',
+                        'force_estimator': 'specific_force',
                         'shadow_mode': False,
                         'calibration_excitation': {
                             'enabled': False,
@@ -2115,6 +2117,11 @@ class WrenchInteractionLoopTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertAlmostEqual(calls[0]['duration'], 12.5)
         self.assertTrue(calls[0]['calibration_mode'])
+        self.assertEqual(calls[0]['config']['force_estimator'], 'momentum')
+        self.assertEqual(
+            controller.mission['Interaction']['config']['wrench_interaction']['force_estimator'],
+            'specific_force',
+        )
         self.assertTrue(
             calls[0]['config']['calibration_excitation']['enabled']
         )

@@ -109,12 +109,24 @@ class FirmwareSCurveCoast:
         self.active = False
         self.distance_controlled = False
         brake = owner.mission['Interaction']['config']['wrench_interaction']['firmware_auto_brake']
+        from Interaction.realtime_jerking import configure_realtime_jerking
+        self.realtime_jerking = configure_realtime_jerking(
+            brake.get('realtime_jerking', False), brake.get('stop_deceleration_m_s2', 3.6))
+        self.max_plan_time_s = float(brake.get('stop_max_time_s', 6.))
         self.endpoint_tracking = (brake.get('impulse_stop') or {}).get('endpoint_tracking', False)
         # Endpoint convergence can continue after the nominal reference ends.
-        self.timeout_s = float(brake.get('stop_max_time_s', 6.)) + (2. if self.endpoint_tracking else 1.)
+        self.timeout_s = self.max_plan_time_s + (2. if self.endpoint_tracking else 1.)
 
-    def begin(self, *, height, release_monotonic_s, sample_id=0, impulse_request=None):
+    def begin(self, *, height, release_monotonic_s, sample_id=0, impulse_request=None, velocity_xy=None):
         owner = self.owner
+        request_options = {}
+        jerking = {}
+        if self.realtime_jerking is not None:
+            jerking = self.realtime_jerking.at_release(velocity_xy, self.max_plan_time_s)
+            request_options['jerking_duration_s'] = jerking['pi_requested_jerking_s']
+        if impulse_request is not None:
+            request_options['distance_request'] = tuple(impulse_request[key] for key in
+                ('stop_distance_m', 'stop_limit_m', 'stop_heading_rad'))
         owner.lo_commander.send_zdistance_setpoint(0., 0., 0., float(height))
         owner._translation_exit_target = None
         baseline, receipt = owner._firmware_brake_status_snapshot()
@@ -124,10 +136,6 @@ class FirmwareSCurveCoast:
             baseline_timeouts=baseline.get('hlCommander.pRelAutoTime'))
         self.completion = FirmwareHoldNotification(owner.cf, session_id=self.session, sequence=self.sequence)
         self.completion.__enter__()
-        request_options = {}
-        if impulse_request is not None:
-            request_options['distance_request'] = tuple(impulse_request[key] for key in
-                ('stop_distance_m', 'stop_limit_m', 'stop_heading_rad'))
         try:
             event = handoff_pi_release_to_firmware(
                 owner.cf, session_id=self.session, sequence=self.sequence,
@@ -157,7 +165,8 @@ class FirmwareSCurveCoast:
         self.active = True
         self.distance_controlled = impulse_request is not None
         self.hold_notice = None
-        owner._log_event('Firmware Post-Release Brake Handoff', {**event, **(impulse_request or {}), 'brake_mode': 'scurve'})
+        owner._log_event('Firmware Post-Release Brake Handoff', {
+            **event, **(impulse_request or {}), **jerking, 'brake_mode': 'scurve'})
         print('[interaction] coast: s-curve', flush=True)
         return True
 

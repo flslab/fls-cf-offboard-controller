@@ -650,6 +650,26 @@ and forward-only handoff protection are unchanged; an overshoot/reversal can
 still cause the hold target to use the current point rather than fly backward
 to the reference endpoint. No online replanning is enabled.
 
+### Release-time Jerking duration
+
+Set `realtime_jerking: true` under `wrench_interaction.firmware_auto_brake`
+for the `level_coast` free-stop `velocity_scurve`. The Pi uses the latest
+horizontal velocity to compute `Tj_min = 1.75 * v0 / a`, then requests
+`Tj = max(0.15 s, 1.20 * Tj_min)` in the release event. The 0.15 s floor is
+the existing FC execution limit. The FC checks the requested duration against
+3.0 s and `stop_max_time_s`, then builds the reference from its release state.
+The Pi's release log records its speed, minimum time and requested duration.
+Preflight checks `hlCommander.pRelRTJVer = 1` on the paired firmware.
+
+To include airframe limits, replace `true` with a mapping containing `mass_kg`,
+`max_total_thrust_n`, `tilt_limit_deg`, `roll_inertia_kg_m2`,
+`pitch_inertia_kg_m2`, and `tilt_torque_nm`. Use a measured stable tilt limit
+within the command limit and a conservative available tilt torque at the
+required thrust. The planner uses the thrust and tilt limits to reduce the
+forward deceleration cap and the inertia and torque limits to bound the
+forward reference's tilt acceleration. The 20% time reserve applies after
+these constraints. Verify physical tracking with the selected airframe and PID.
+
 ### Per-interaction friction for onboard braking
 
 The compensated attitude S-curve can use the kinetic friction selected for the

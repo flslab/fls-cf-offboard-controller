@@ -373,7 +373,7 @@ class Controller:
         from Interaction.terminal_shadow import requested as terminal_shadow_requested
         terminal_shadow_requested(self.mission)
         from Interaction.impulse_stop import configuration as impulse_stop_configuration
-        impulse_stop_configuration(self.mission)
+        impulse_stop = impulse_stop_configuration(self.mission)
         from Interaction.firmware_pid_reset import reset_parameters
         self._firmware_reset_config = {key: mode[key] for key in (
             'reset_on_mode_change', 'reset_xy_on_scurve_transition') if key in mode}
@@ -462,6 +462,15 @@ class Controller:
         self.firmware_auto_brake_stop_min_peak = float(min_peak)
         level_scurve = (translation.get('behavior') == 'level_coast'
                         and (translation.get('level_coast') or {}).get('coast_command_mode') == 'scurve')
+        from Interaction.realtime_jerking import configure_realtime_jerking
+        self._firmware_realtime_jerking = configure_realtime_jerking(mode.get('realtime_jerking', False), decel)
+        if self._firmware_realtime_jerking is not None and (
+                not level_scurve or not (translation.get('level_coast') or {}).get('coasting_enabled', True)
+                or brake_mode != 'scurve' or profile.get('shape') != 'velocity_scurve'
+                or profile.get('state_matched_start') or profile.get('friction_from_interaction')
+                or stop > 0 or impulse_stop is not None):
+            raise ValueError('realtime_jerking requires a level_coast free-stop velocity_scurve '
+                             'without state matching, friction or a distance request')
         if level_scurve and self.args.controller_type != 'pid':
             raise ValueError('S-curve coast requires the PID controller')
         full_pose_scurve = (brake_mode == 'scurve'
@@ -621,8 +630,12 @@ class Controller:
             # Explicitly clear a previous measured-speed gate on the same FC.
             curve_expected['hlCommander.pRelHoldG'] = 0
         capabilities = {'hlCommander.pRelEnd': 1} if analytic.get('hlCommander.pRelHold') == 3 else {}
+        realtime_jerking = getattr(self, '_firmware_realtime_jerking', None)
         request_opt_in = (getattr(self, '_firmware_stop_deceleration_explicit', False) or
                           (bool(analytic) and self.firmware_auto_brake_stop_distance_m > 0))
+        if realtime_jerking is not None:
+            capabilities['hlCommander.pRelRTJVer'] = 1
+            request_opt_in = True
         from Interaction.impulse_stop import configuration as impulse_stop_configuration
         impulse_stop = impulse_stop_configuration(self.mission)
         if impulse_stop is not None:
@@ -636,6 +649,8 @@ class Controller:
         if request_opt_in or 'pRelScA' in toc.get('hlCommander', {}):
             curve_expected['hlCommander.pRelScA'] = (
                 getattr(self, 'firmware_auto_brake_stop_deceleration_m_s2', 3.6) if velocity_mode else 3.6)
+            if realtime_jerking is not None:
+                curve_expected['hlCommander.pRelScA'] = realtime_jerking.max_deceleration_m_s2
         if request_opt_in:
             curve_expected.update({'hlCommander.pRelScD':self.firmware_auto_brake_stop_distance_m,
                 'hlCommander.pRelScT':self.firmware_auto_brake_stop_max_time_s})

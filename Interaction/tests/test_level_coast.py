@@ -7,7 +7,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from controller import Controller, LowBatteryException
-from Interaction.interactions import InteractionsControl, StaleLocalizationError, BoundaryExceededError
+from Interaction.interactions import (
+    InteractionsControl, StaleLocalizationError, BoundaryExceededError, ViconMotionUnavailable,
+)
 from Interaction.level_coast import (
     LevelCoastCycle, VelocityContactDetector, validate_level_coast,
 )
@@ -567,6 +569,39 @@ class LevelCoastLoopTests(unittest.TestCase):
         self.assertGreaterEqual(waited,.10-1e-6)
         self.assertLessEqual(waited,.12)
 
+    def test_scurve_vicon_delay_keeps_firmware_in_control_until_fresh_capture(self):
+        control, commands, phases, _ = self.run_scenario(
+            coast_command_mode='scurve', command_mode='position', handoff_options={},
+            duration=1.2, scurve_completion_s=.24, pressed_fn=lambda t: .08 <= t < .16,
+            speed_fn=lambda t: .12 if .08 <= t < .20 else 0.,
+            vicon_unavailable_fn=lambda t: .24 <= t < .46)
+        capture = next(phase for phase in phases if phase['phase'] == 'capture')
+        release_time = control.curve_clock['releases'][0][0]
+        self.assertGreaterEqual(capture['elapsed_s'], .46 - 1e-6)
+        self.assertFalse(any(release_time < t < .46 - 1e-6 for t, _, _ in commands))
+        self.assertTrue(any(row.get('vicon_motion_unavailable')
+                            for row in control.log_manager.groups['wrench_observer']))
+        waits = [call.args[1] for call in control._log_event.call_args_list
+                 if call.args[0] == 'Level Coast Capture Waiting For Vicon']
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(waits[0]['control_owner'], 'firmware_endpoint_hold')
+
+    def test_scurve_capture_vicon_wait_is_bounded(self):
+        requested = []
+
+        def unavailable(t):
+            if t >= .24:
+                requested.append(t)
+                return True
+            return False
+
+        self.run_scenario(coast_command_mode='scurve', command_mode='position',
+                          handoff_options={}, fault='vicon_timeout', duration=1.2,
+                          pressed_fn=lambda t: .08 <= t < .16,
+                          vicon_unavailable_fn=unavailable)
+        self.assertGreaterEqual(requested[-1], .40)
+        self.assertLessEqual(requested[-1], .45)
+
     def test_scurve_hold_defers_out_of_envelope_capture_without_ending_mission(self):
         for recovery_s in (.18, None):
             with self.subTest(recovery_s=recovery_s):
@@ -1002,7 +1037,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                      curve_fault=None, estimator_switch_at=None, force_config=None,
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
-                     initial_motion_options=None):
+                     initial_motion_options=None, vicon_unavailable_fn=None):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1212,6 +1247,8 @@ class LevelCoastLoopTests(unittest.TestCase):
         control._vicon_velocity_reference_for_onboard_state = vicon_velocity
         def vicon_motion(reference_state, *, max_time_skew_s):
             self.assertEqual(max_time_skew_s, .035)
+            if vicon_unavailable_fn is not None and vicon_unavailable_fn(clock['t']):
+                raise ViconMotionUnavailable('test delayed Vicon frame')
             velocity, stamp, skew = vicon_velocity(reference_state, max_time_skew_s=None)
             return reference_state['position'].copy(), velocity, stamp, skew
         control._vicon_motion_reference_for_onboard_state = vicon_motion
@@ -1235,7 +1272,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                     'boundary':BoundaryExceededError, 'motor':RuntimeError, 'sensor':RuntimeError,
                     'yaw':RuntimeError, 'yaw_switch':RuntimeError, 'target':BoundaryExceededError,
                     'pid':RuntimeError, 'vicon':StaleLocalizationError,
-                    'capture_age':StaleLocalizationError}
+                    'capture_age':StaleLocalizationError, 'vicon_timeout': ViconMotionUnavailable}
         if fault == 'target':
             control.bounds['x_max'] = .05
         with patch('Interaction.level_coast.time.time', side_effect=lambda:1000.+clock['t']), \

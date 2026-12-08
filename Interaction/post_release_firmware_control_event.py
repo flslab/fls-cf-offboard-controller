@@ -16,6 +16,8 @@ import time
 
 from cflib.crtp.crtpstack import CRTPPacket, CRTPPort
 
+from Interaction.realtime_jerking import MIN_FIRMWARE_TAIL_S, MAX_FIRMWARE_TAIL_S
+
 
 COMMAND_TYPE = 15
 VERSION = 1
@@ -25,8 +27,10 @@ FRICTION_VERSION = 2
 FRICTION_PACKET = struct.Struct('<BBHIIIf')
 DISTANCE_VERSION = 3
 DISTANCE_PACKET = struct.Struct('<BBHIIIfff')
-RELEASE_VERSIONS = {PACKET.size: VERSION, FRICTION_PACKET.size: FRICTION_VERSION,
-                    DISTANCE_PACKET.size: DISTANCE_VERSION}
+JERKING_VERSION = 4
+JERKING_PACKET = struct.Struct('<BBHIIIf')
+RELEASE_FORMATS = {(PACKET.size, VERSION), (FRICTION_PACKET.size, FRICTION_VERSION),
+                   (DISTANCE_PACKET.size, DISTANCE_VERSION), (JERKING_PACKET.size, JERKING_VERSION)}
 VICON_POSITION_TYPE = 16
 VICON_POSITION_PACKET = struct.Struct('<BIIfff')
 HOLD_NOTICE_TYPE = 17
@@ -65,7 +69,7 @@ def firmware_release_rejection_diagnostics(brake_log):
         reason, 'reason not yet available' if not reason else 'unknown reason')
     detail_description = None
     if reason == 10:
-        detail_description = {1:'invalid distance/deceleration request',
+        detail_description = {1:'invalid stop request (distance, deceleration or Jerking duration)',
             2:'distance too short for the deceleration cap and smooth tail',
             3:'cannot stop within the configured duration without violating the deceleration cap',
             4:'no forward speed',5:'unsupported curve execution mode'}.get(detail, 'unknown request failure')
@@ -422,7 +426,8 @@ def friction_release_options(brake_config, kinetic_mu):
 
 def encode_pi_release_command(*, session_id, sequence, arduino_sample_ms,
                               pi_receive_monotonic_ns, send_monotonic_ns,
-                              kinetic_friction_coefficient=None, distance_request=None):
+                              kinetic_friction_coefficient=None, distance_request=None,
+                              jerking_duration_s=None):
     for name, value, limit in (
         ('session_id', session_id, 0xFFFFFFFF),
         ('sequence', sequence, 0xFFFF),
@@ -437,6 +442,13 @@ def encode_pi_release_command(*, session_id, sequence, arduino_sample_ms,
     if not 0 <= elapsed_ns <= MAX_PI_EVENT_AGE_US * 1000:
         raise ValueError('Pi release receive event is future-dated or stale')
     elapsed_us = elapsed_ns // 1000
+    if jerking_duration_s is not None:
+        if (distance_request is not None or kinetic_friction_coefficient is not None or
+                type(jerking_duration_s) not in (int, float) or not math.isfinite(jerking_duration_s) or
+                not MIN_FIRMWARE_TAIL_S <= jerking_duration_s <= MAX_FIRMWARE_TAIL_S):
+            raise ValueError('invalid per-release Jerking duration or conflicting request')
+        return JERKING_PACKET.pack(COMMAND_TYPE, JERKING_VERSION, sequence,
+            session_id, arduino_sample_ms, elapsed_us, jerking_duration_s), elapsed_us
     if distance_request is not None:
         distance, limit, heading = distance_request
         if (kinetic_friction_coefficient is not None or
@@ -459,7 +471,8 @@ def encode_pi_release_command(*, session_id, sequence, arduino_sample_ms,
 def send_pi_release_command_once(
         cf, *, session_id, sequence, arduino_sample_ms,
         pi_receive_monotonic_ns, firmware_auto_brake_armed=False,
-        monotonic_ns=time.monotonic_ns, kinetic_friction_coefficient=None, distance_request=None):
+        monotonic_ns=time.monotonic_ns, kinetic_friction_coefficient=None, distance_request=None,
+        jerking_duration_s=None):
     """Send once only after explicit firmware capability/arming validation.
 
     The HLC acknowledgement is separate; losing it must not cause automatic
@@ -474,6 +487,7 @@ def send_pi_release_command_once(
         pi_receive_monotonic_ns=pi_receive_monotonic_ns,
         send_monotonic_ns=send_ns,
         kinetic_friction_coefficient=kinetic_friction_coefficient, distance_request=distance_request,
+        jerking_duration_s=jerking_duration_s,
     )
     packet = CRTPPacket()
     packet.set_header(CRTPPort.SETPOINT_HL, 0)
@@ -508,9 +522,8 @@ def parse_pi_release_ack(packet, *, request_payload_hex,
     except (TypeError, ValueError):
         return None
     data = bytes(packet.data)
-    if (len(request) not in RELEASE_VERSIONS or
+    if (len(request) < 2 or (len(request), request[1]) not in RELEASE_FORMATS or
             request[0] != COMMAND_TYPE or
-            request[1] != RELEASE_VERSIONS[len(request)] or
             len(data) != len(request) + 1 or data[:-1] != request):
         return None
     return {
@@ -526,7 +539,7 @@ def handoff_pi_release_to_firmware(
         cf, *, session_id, sequence, arduino_sample_ms,
         pi_receive_monotonic_ns, firmware_auto_brake_armed=False,
         ack_timeout_s=0.15, monotonic_ns=time.monotonic_ns,
-        kinetic_friction_coefficient=None, distance_request=None):
+        kinetic_friction_coefficient=None, distance_request=None, jerking_duration_s=None):
     """Confirm a firmware-owned LL-to-HLC transfer using the matching ACK.
 
     A timeout is ambiguous: this function never retries the release event or
@@ -564,6 +577,7 @@ def handoff_pi_release_to_firmware(
             pi_receive_monotonic_ns=pi_receive_monotonic_ns,
             send_monotonic_ns=send_ns,
             kinetic_friction_coefficient=kinetic_friction_coefficient, distance_request=distance_request,
+            jerking_duration_s=jerking_duration_s,
         )
         request = payload.hex()
         packet = CRTPPacket()
