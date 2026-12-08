@@ -269,5 +269,38 @@ class PositionHandoffTests(unittest.TestCase):
         self.assertLess(np.linalg.norm(v[:2]),.005)
         self.assertLess(max(np.maximum.accumulate(positions)-positions),.002)
 
+    def test_scurve_capture_resists_sustained_reverse_drift_while_waiting_to_settle(self):
+        handoff = PositionHandoff(parameters(), {}, {}, scurve_brake_release=True)
+        push = np.array([.6, .8])
+        yaw = .7
+        rotation = np.array([[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]])
+        position = np.array([.55, .48, 1.])
+        entry_xy = position[:2].copy()
+        velocity = np.array([*(.008*push), 0.])
+        actual_acceleration = np.zeros(2)
+        commands = []
+        along_positions = []
+        dt = .01
+        for k in range(600):
+            roll_pitch = -(rotation @ actual_acceleration)[::-1]/9.81
+            target, status = handoff.update(
+                position=position, velocity=velocity, attitude_rpy=[*roll_pitch, yaw],
+                angular_velocity=(.10, 0., 0.), motion_position=position, motion_velocity=velocity,
+                timestamp=k*dt, motion_time=k*dt, height=1., incoming_rp_deg=(0., 0.),
+                allow_hold=False, settle_before_hold=True, push_direction_xy=push,
+            )
+            velocity_error = handoff.kp*(rotation @ (target[:2]-position[:2])) - rotation @ velocity[:2]
+            commands.append(rotation.T @ (9.81*np.radians(handoff.kv)*velocity_error))
+            requested = commands[max(0, k-2)]
+            actual_acceleration += (requested - .18*push - actual_acceleration)*dt/.08
+            velocity[:2] += actual_acceleration*dt
+            position[:2] += velocity[:2]*dt
+            along_positions.append(float(push @ (position[:2]-entry_xy)))
+
+        self.assertIsNone(handoff.anchor)
+        self.assertFalse(handoff.complete)
+        self.assertGreater(status['position_handoff_backtrack_m'], .005)
+        self.assertLess(max(np.maximum.accumulate(along_positions)-along_positions), .03)
+
 
 if __name__=='__main__':unittest.main()
