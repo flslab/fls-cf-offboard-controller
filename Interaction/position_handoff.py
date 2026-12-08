@@ -127,6 +127,7 @@ class PositionHandoff:
         self.started = self.last_time = self.last_motion_time = None
         self.anchor = self.goal = self.last_motion_velocity = self.initial_acceleration = None
         self.cross_axis = self.cross_target = None
+        self.push_axis = self.capture_along_m = None
         self.brake_release_axis = None
         self.acceleration = np.zeros(2)
         self.measured_acceleration = np.zeros(2)
@@ -193,6 +194,8 @@ class PositionHandoff:
                 if (direction.shape != (2,) or not np.isfinite(direction).all()
                         or not np.isclose(np.linalg.norm(direction), 1.)):
                     raise ValueError('Position handoff requires a unit XY push direction')
+                self.push_axis = direction.copy()
+                self.capture_along_m = float(direction @ mp[:2])
                 self.cross_axis = np.array([-direction[1], direction[0]])
                 self.cross_target = float(np.dot(self.cross_axis, mp[:2]))
             rp = np.asarray(incoming_rp_deg, dtype=float)
@@ -226,15 +229,20 @@ class PositionHandoff:
         position_error = np.zeros(2) if reference is None else reference[:2]-mp[:2]
         cross_error = (None if self.cross_axis is None else
                        self.cross_target - float(np.dot(self.cross_axis, mp[:2])))
-        cross_only = reference is None and cross_error is not None
-        if cross_only:
-            position_error = self.cross_axis * cross_error
-        position_accel_body = decay*self.kp*(rotation @ position_error)
-        if cross_only:
-            # Unequal body-axis gains must not turn a lateral error into a
-            # command to return along the push direction.
+        backtrack = (None if self.push_axis is None else
+                     max(0., self.capture_along_m - float(self.push_axis @ mp[:2])))
+        position_gain = decay*self.kp
+        if reference is None and cross_error is not None:
+            # Resist drift behind the handoff point while allowing forward motion.
+            # Project the gains separately to keep lateral error out of this term.
+            position_error = self.cross_axis*cross_error + self.push_axis*backtrack
             cross_body = rotation @ self.cross_axis
-            position_accel_body = cross_body * np.dot(cross_body, position_accel_body)
+            push_body = rotation @ self.push_axis
+            position_accel_body = (
+                cross_body * float(position_gain @ cross_body**2) * cross_error
+                + push_body * float(position_gain @ push_body**2) * backtrack)
+        else:
+            position_accel_body = position_gain*(rotation @ position_error)
         desired = rotation.T @ (position_accel_body - decay*(rotation @ mv[:2]))
         if self.goal is not None:
             # A moderate, critically damped correction keeps the jerk limiter
@@ -308,5 +316,6 @@ class PositionHandoff:
             'position_handoff_motion_time': motion_time}
         if cross_error is not None:
             status['position_handoff_cross_error_m'] = cross_error
+            status['position_handoff_backtrack_m'] = backtrack
             status['position_handoff_tilt_error_deg'] = tilt_error_deg.tolist()
         return target, status
