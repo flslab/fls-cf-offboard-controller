@@ -106,17 +106,16 @@ class GuardedWaypoint:
         # self.check()
 
     def check(self):
-        pass
-        # own, peer = self._fresh_positions()
-        # peer_origin = self.peer_park_xy if self._peer_parked else self.peer_initial_position
-        # if segment_distance_xy(peer, peer_origin, self.peer_park_xy) > PEER_PARK_RADIUS_M:
-        #     raise WaypointAbort('lb12 left its permitted approach or parking area.')
-        # separation = math.dist(own[:2], peer[:2])
+        own, peer = self._fresh_positions()
+        peer_origin = self.peer_park_xy if self._peer_parked else self.peer_initial_position
+        if segment_distance_xy(peer, peer_origin, self.peer_park_xy) > PEER_PARK_RADIUS_M:
+            raise WaypointAbort('lb12 left its permitted approach or parking area.')
+        separation = math.dist(own[:2], peer[:2])
         # if separation < CLEARANCE_M + CORRIDOR_HALF_WIDTH_M:
         #     raise WaypointAbort(f'Horizontal separation fell to {separation:.2f} m.')
         # if segment_distance_xy(own, *self._leg) > CORRIDOR_HALF_WIDTH_M:
         #     raise WaypointAbort('lb11 left the fixed flight corridor.')
-        # return own, separation
+        return own, separation
 
     def monitored_sleep(self, safe_sleep, duration_s):
         deadline = time.monotonic() + duration_s
