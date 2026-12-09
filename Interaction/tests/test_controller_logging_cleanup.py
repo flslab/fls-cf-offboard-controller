@@ -146,6 +146,30 @@ class LoggingCleanupTests(unittest.TestCase):
         controller.cf.param.set_value.assert_called_with('hlCommander.pRelAuto', '0')
         self.assertFalse(controller.flying)
 
+    def test_guarded_waypoint_lands_without_another_goto(self):
+        handoff = Mock()
+        namespace = methods({'land'}, time=Mock(), math=math, logger=Mock(),
+                            CommandWrapper=CommandWrapper, HandoffError=HandoffError,
+                            handoff_to_high_level=handoff)
+        logs = Mock()
+        logs.get_latest_cf_log_data.side_effect = [1.0, 0.2, 1.0]
+        controller = SimpleNamespace(
+            args=SimpleNamespace(skip_landing=False, takeoff_altitude=1.0, vicon=True),
+            hl_commander=Mock(), ll_commander=Mock(), cf=Mock(), log_manager=logs,
+            voltage=7.4, init_coord=[0.0, 0.0, 0.0], flying=True,
+            mission=None, use_flowdeck=False, _guarded_waypoint=object(),
+            _send_landing_confirmation=Mock(),
+        )
+
+        namespace['land'](controller)
+
+        handoff.assert_called_once_with(
+            controller.ll_commander, controller.hl_commander, 'land', 0.1, 2.0,
+            dry_run=False,
+        )
+        controller.hl_commander.stop.assert_called_once_with()
+        self.assertFalse(controller.flying)
+
     def test_compressed_interaction_pose_is_used_for_return_and_stale_pose_is_not(self):
         for age in (.01, .5):
             with self.subTest(age=age):

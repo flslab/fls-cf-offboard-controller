@@ -171,6 +171,29 @@ solutions that pass the configured reprojection, feature-count, image-span,
 innovation, and temporal gates. The packet carries `FC EKF yaw - PnP yaw` in
 radians and never forwards PnP roll or pitch.
 
+### `interaction: pusher` fixed waypoint
+
+In an SFL mission run with the usual orchestrator `--interaction` command,
+set `drones.lb11.interaction: pusher` and add `drones.lb11.pusher_waypoint`
+with the three Vicon world coordinates in metres for the Enter-triggered leg.
+`drones.lb11.target` is the initial hover position. Keep
+`drones.lb12.interaction: single` and confirm both pointcloud assignments
+in the dispatcher.
+
+After takeoff, lb11 waits for lb12 to reach its target and then moves to its
+own initial target. The orchestrator terminal prompts you at that point.
+Press Enter to fly to `pusher_waypoint` and hover. Type `r` and press Enter
+to return to `target` for another trial. Ctrl+C
+uses the existing swarm emergency landing. The `go_to` reference peaks at
+up to 0.5 m/s and ends at zero speed.
+
+Lb11's flight legs must pass at least 1.20 m horizontally from lb12's target.
+Lb11's takeoff point must have the same clearance from lb12's initial
+approach. The distance includes the 0.80 m clearance, the 0.20 m park radius,
+and the tracking reserve. Lb12's live pointcloud position is used to monitor
+separation. Loss of fresh tracking or a corridor violation requests that lb11
+land in place. The flight log records each commanded waypoint and measured arrival.
+
 ### Model-contact calibration and parallel diagnostics
 
 For a separate **motors-off estimator IMU calibration** (six known fixture

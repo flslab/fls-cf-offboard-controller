@@ -341,7 +341,20 @@ class Controller:
                     self.led.clear()
                 if getattr(self, '_imu_validation_capture', None) is not None:
                     self._imu_validation_capture.arm_requested()
-                self.arm()
+                waypoint = getattr(self, '_guarded_waypoint', None)
+                if waypoint is not None:
+                    safe_sleep = self._safe_sleep
+                    waypoint.prepare(self.init_coord, self.args.takeoff_altitude,
+                                     safe_sleep, self.args.mocap_ready_timeout)
+                    self._safe_sleep = lambda seconds: waypoint.monitored_sleep(safe_sleep, seconds)
+                try:
+                    self.arm()
+                    if waypoint is not None:
+                        self._safe_sleep(0)
+                except BaseException:
+                    if waypoint is not None:
+                        self.cf.platform.send_arming_request(False)
+                    raise
                 self.takeoff()
             self.run_mission()
         except BaseException as error:
@@ -1368,6 +1381,24 @@ class Controller:
             raise Exception(f"No mission found for drone {self.args.drone_id}")
         else:
             self.mission = self.missions[0]
+            if (getattr(self.args, 'interaction', False) and not getattr(self.args, 'ground_test', False)
+                    and self.mission['drones'][self.args.drone_id].get('interaction') == 'pusher'):
+                from Interaction.guarded_waypoint import GuardedWaypoint
+                if (self.args.drone_id != 'lb11' or not self.args.vicon
+                        or self.args.vicon_mode != 'pointcloud' or self.args.droneless):
+                    raise ValueError('interaction: pusher requires lb11 with Vicon pointcloud')
+                peer = self._get_drone_by_id('lb12')
+                if not peer or 'lb12' not in self.mission['drones']:
+                    raise ValueError('interaction: pusher requires lb12 in this mission')
+                pusher = self.mission['drones']['lb11']
+                if 'pusher_waypoint' not in pusher:
+                    raise ValueError('interaction: pusher requires lb11.pusher_waypoint')
+                self._guarded_waypoint = GuardedWaypoint(
+                    pusher['target'][:3], pusher['pusher_waypoint'], peer['init_pos'],
+                    self.mission['drones']['lb12']['target'][:3],
+                )
+                # The single-role aircraft still receives the full interaction policy.
+                self.mission = {**self.mission, 'Interaction': {'action': 'pusher', 'config': {}}}
             if getattr(self.args, 'crazysim', False):
                 # This marker is injected locally and cannot be supplied by a
                 # downloaded hardware mission to bypass flight calibration.
@@ -1476,7 +1507,16 @@ class Controller:
                            source_metadata=getattr(self.args, 'vicon_source_metadata', False),
                            async_callbacks=getattr(self.args, 'vicon_async_callbacks', False), **mocap_options)
 
-        if self.args.vicon_mode == "rigidbody":
+        waypoint = getattr(self, '_guarded_waypoint', None)
+        if waypoint is not None:
+            def on_lb11_pose(frame):
+                if waypoint.observe('lb11', frame):
+                    on_pose(frame)
+
+            self.mocap.subscribe_point(self.args.init_pos, on_lb11_pose, name='lb11')
+            self.mocap.subscribe_point(waypoint.peer_initial_position,
+                                       lambda frame: waypoint.observe('lb12', frame), name='lb12')
+        elif self.args.vicon_mode == "rigidbody":
             logger.info(f"Subscribing to RigidBody: {self.args.obj_name}")
             self.mocap.subscribe_object(self.args.obj_name, on_pose)
         elif self.args.vicon_mode == "pointcloud":
@@ -1845,14 +1885,15 @@ class Controller:
                 self.flying = False
                 self._send_landing_confirmation(voltage)
                 return
-            # All stop reasons use an acknowledged return-to-takeoff plan.
             # Disable further automatic release plans before handing ownership back.
             if getattr(self, 'firmware_auto_brake_enabled', False):
                 self.cf.param.set_value('hlCommander.pRelAuto', '0')
             if getattr(self.args, 'crazysim', False):
                 self.cf.param.set_value('hlCommander.pRelVel', '0')
             try:
-                if (self.init_coord is not None
+                # A guarded waypoint abort must descend without another horizontal leg.
+                if (getattr(self, '_guarded_waypoint', None) is None
+                        and self.init_coord is not None
                         and all(v is not None and math.isfinite(v)
                                 for v in (current_x, current_y, current_z))):
                     initial_x, initial_y, _ = self.init_coord
@@ -2519,6 +2560,11 @@ class Controller:
         else:
             self._activate_pid_controller()
         self._activate_high_level_commander()
+        if (getattr(self, '_guarded_waypoint', None) is not None and
+                'pRelAuto' in self.cf.param.toc.toc.get('hlCommander', {})):
+            from Interaction.firmware_parameter_confirmation import confirm_firmware_mode_parameters
+            self.cf.param.set_value('hlCommander.pRelAuto', '0')
+            confirm_firmware_mode_parameters(self.cf.param, expected={'hlCommander.pRelAuto': 0})
         if self.use_flowdeck:
             self._set_pid_values(self.cfg.PID_VALUES_FLOWDECK)
         else:
@@ -3173,7 +3219,11 @@ class Controller:
                 self._safe_sleep(30)
                 return
 
-            if self.mission.get('Interaction', {}).get('config', {}).get('behavior') == 'prev':
+            waypoint = getattr(self, '_guarded_waypoint', None)
+            if waypoint is not None:
+                waypoint.run(self.hl_commander.go_to, self._safe_sleep, self.args.init_yaw,
+                             self.log_manager.add_log_entry, self.push_socket.send_json)
+            elif self.mission.get('Interaction', {}).get('config', {}).get('behavior') == 'prev':
                 logger.info('Prev behavior: running SFL position hold without interaction detection.')
                 self.run_multiple_orchestrated_missions()
             elif self.args.intractable_illumination:
@@ -3279,6 +3329,7 @@ class Controller:
         except Exception as e:
             logging.error(f"Interaction Error: {e}\n")
             if (getattr(self, 'firmware_auto_brake_enabled', False) or
+                    getattr(self, '_guarded_waypoint', None) is not None or
                     (self.mission or {}).get('Interaction', {}).get('config', {}).get('behavior') in ('level_coast', 'prev') or
                     getattr(self.args, 'contact_attitude_run', None) is not None):
                 raise
@@ -3289,7 +3340,8 @@ class Controller:
                 == 'post-release-15state'
             ):
                 self.cf.param.set_value('kalmanPRel.controlRp', '0')
-            if not getattr(self, 'firmware_auto_brake_enabled', False):
+            if (getattr(self, '_guarded_waypoint', None) is None
+                    and not getattr(self, 'firmware_auto_brake_enabled', False)):
                 self.ll_commander.send_notify_setpoint_stop()
 
     def calibration_switch(self):
@@ -4015,6 +4067,10 @@ class Controller:
                         handle_command(self, msg)
                     elif msg.get('cmd') == 'START':
                         return True
+                    elif msg.get('cmd') == 'PUSHER_MOVE' and msg.get('id') == self.args.drone_id:
+                        waypoint = getattr(self, '_guarded_waypoint', None)
+                        if waypoint is not None:
+                            waypoint.request(msg.get('action'), msg.get('sequence'))
                 except zmq.Again:
                     pass
 
