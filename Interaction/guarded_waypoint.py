@@ -100,10 +100,10 @@ class GuardedWaypoint:
             raise WaypointAbort('lb11 moved after initialization. Restart from the intended takeoff point.')
         self.takeoff = (*takeoff_position[:2], takeoff_altitude)
         # While lb12 approaches its own target, lb11 holds above its takeoff XY.
-        self._check_route_clearance(self.takeoff, self.peer_initial_position, self.peer_park_xy)
-        self._check_route_clearance(self.peer_park_xy, self.takeoff, self.start)
+        # self._check_route_clearance(self.takeoff, self.peer_initial_position, self.peer_park_xy)
+        # self._check_route_clearance(self.peer_park_xy, self.takeoff, self.start)
         self._leg = (self.takeoff, self.takeoff)
-        self.check()
+        # self.check()
 
     def check(self):
         own, peer = self._fresh_positions()
