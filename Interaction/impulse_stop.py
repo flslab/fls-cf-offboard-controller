@@ -4,6 +4,7 @@ import math
 from Interaction.position_handoff import handoff_enabled
 
 IMPULSE_MAX_SAMPLE_GAP_S = .05
+GRAVITY_M_S2 = 9.81
 
 
 def configuration(mission):
@@ -26,7 +27,13 @@ def configuration(mission):
             or profile.get('handoff') != 'curve_endpoint_forward'
             or profile.get('state_matched_start') or profile.get('friction_from_interaction')):
         raise ValueError('impulse_stop requires KID specific force and compensated S-curve distance tracking')
-    limits = {'mass_kg': (0.01, 10), 'friction_decel_m_s2': (0.05, 10),
+    uses_mu = 'friction_mu' in options
+    if uses_mu and 'friction_decel_m_s2' in options:
+        raise ValueError('impulse_stop requires exactly one of friction_mu and friction_decel_m_s2')
+    friction_key = 'friction_mu' if uses_mu else 'friction_decel_m_s2'
+    friction_scale = GRAVITY_M_S2 if uses_mu else 1.
+    friction_limits = (0.05 / friction_scale, 10 / friction_scale)
+    limits = {'mass_kg': (0.01, 10), friction_key: friction_limits,
               'max_distance_m': (0.01, 2), 'boundary_margin_m': (0.05, 1)}
     for key, (lower, upper) in limits.items():
         value = options.get(key)
@@ -38,6 +45,9 @@ def configuration(mission):
     drag = options.get('air_drag_kg_per_m', 0.)
     if type(drag) not in (int, float) or not math.isfinite(drag) or not 0 <= drag <= 10:
         raise ValueError('impulse_stop.air_drag_kg_per_m must be in [0, 10]')
+    if uses_mu:
+        options = options.copy()
+        options['friction_decel_m_s2'] = options.pop('friction_mu') * GRAVITY_M_S2
     return options
 
 

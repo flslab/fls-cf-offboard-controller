@@ -6,7 +6,8 @@ import numpy as np
 
 from cflib.crtp.crtpstack import CRTPPacket, CRTPPort
 
-from Interaction.impulse_stop import ImpulseStop, virtual_stop
+from Interaction.impulse_stop import ImpulseStop, configuration, virtual_stop
+from Interaction.mission_profiles import resolve_mission_profiles
 from Interaction.position_handoff import PositionHandoff
 from Interaction.tests.test_position_handoff import parameters
 from Interaction.post_release_firmware_control_event import (
@@ -22,6 +23,48 @@ class ImpulseStopTests(unittest.TestCase):
         }, .035)
         self.bounds = {axis + '_min': -1.5 for axis in 'xy'}
         self.bounds.update({axis + '_max': 1.5 for axis in 'xy'})
+
+    def mission_with_friction(self, **friction):
+        options = dict(self.stop.options)
+        del options['friction_decel_m_s2']
+        options.update(friction)
+        return resolve_mission_profiles({
+            'boundary_limits': self.bounds,
+            'Interaction': {'config': {
+                'behavior': 'level_coast', 'detection_method': 'model',
+                'level_coast': {'coast_command_mode': 'scurve'},
+                'wrench_interaction_profile': 'level_coast',
+                'wrench_interaction': {
+                    'force_estimator': 'specific_force',
+                    'firmware_auto_brake': {'impulse_stop': options},
+                },
+            }},
+        })
+
+    def test_friction_mu_gives_the_same_stop_request_as_equivalent_deceleration(self):
+        mission = self.mission_with_friction(friction_mu=0.1019367991845056)
+        mu_options = configuration(mission)
+        self.assertEqual(mu_options['friction_decel_m_s2'], 1.)
+        decel_options = configuration(self.mission_with_friction(friction_decel_m_s2=1.))
+        requests = []
+        for options in (mu_options, decel_options):
+            stop = ImpulseStop(options, .035)
+            stop.sample(0., (1., 0.))
+            stop.sample(.02, (1., 0.))
+            requests.append(stop.request((1., 0.), (0., 0.), self.bounds, .02))
+        self.assertIsNotNone(requests[0])
+        self.assertEqual(requests[0], requests[1])
+        wrench = mission['Interaction']['config']['wrench_interaction']
+        source_options = wrench['firmware_auto_brake']['impulse_stop']
+        self.assertIn('friction_mu', source_options)
+        self.assertNotIn('friction_decel_m_s2', source_options)
+
+    def test_friction_mu_rejects_out_of_range_or_conflicting_values(self):
+        for mu in (0., -0.1, 2., float('nan'), True):
+            with self.subTest(mu=mu), self.assertRaisesRegex(ValueError, 'friction_mu must be in'):
+                configuration(self.mission_with_friction(friction_mu=mu))
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            configuration(self.mission_with_friction(friction_mu=.1, friction_decel_m_s2=1.))
 
     def test_impulse_projection_and_boundary_limit(self):
         for index in range(6):
