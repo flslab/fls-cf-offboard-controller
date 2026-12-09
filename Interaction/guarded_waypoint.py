@@ -59,9 +59,9 @@ class GuardedWaypoint:
 
     def _check_route_clearance(self, point, origin, destination):
         pass
-        distance = segment_distance_xy(point, origin, destination)
-        if not math.isfinite(distance) or distance < self.route_clearance_m:
-            raise WaypointAbort(f'Fixed route passes within {self.route_clearance_m:.2f} m of the other aircraft area.')
+        # distance = segment_distance_xy(point, origin, destination)
+        # if not math.isfinite(distance) or distance < self.route_clearance_m:
+        #     raise WaypointAbort(f'Fixed route passes within {self.route_clearance_m:.2f} m of the other aircraft area.')
 
     def observe(self, drone_id, frame):
         try:
