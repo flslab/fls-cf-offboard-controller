@@ -42,7 +42,7 @@ class GuardedWaypoint:
         # if any(len(position) != 3 or not all(math.isfinite(x) for x in position)
         #        for position in (self.start, self.waypoint, self.peer_initial_position, peer_target)):
         #     raise ValueError('pusher waypoints and lb12 positions require three finite coordinates')
-        # self.peer_park_xy = peer_target[:2]
+        self.peer_park_xy = peer_target[:2]
         # if min(self.start[2], self.waypoint[2]) < 0.30:
         #     raise ValueError('pusher waypoint altitudes must be at least 0.30 m')
         # if math.dist(self.start, self.waypoint) <= ARRIVAL_TOLERANCE_M:
