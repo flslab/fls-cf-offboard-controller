@@ -130,6 +130,57 @@ class PositionHandoffTests(unittest.TestCase):
         self.assertFalse(handoff.complete)  # Estimator 2 must still be confirmed.
         np.testing.assert_allclose(handoff.anchor, [*(entry_xy + forward_displacement*push), 1.])
 
+    def test_reverse_handoff_locks_furthest_forward_position_and_waits_for_fresh_ack_state(self):
+        for x, vx in ((.009, -.02), (.004, -.002)):
+            with self.subTest(position=x, speed=vx):
+                h = PositionHandoff(parameters(), {}, {}, scurve_brake_release=True)
+
+                def update(t, x, vx, *, motion_time=None, allow_hold=False):
+                    return h.update(
+                        position=(x, 0., 1.), velocity=(.04, 0., 0.), attitude_rpy=(.04, 0., 0.),
+                        angular_velocity=(0., 0., 0.), motion_position=(x, .2 if t == 0. else .201, 1.),
+                        motion_velocity=(vx, -.12, 0.), timestamp=t,
+                        motion_time=t if motion_time is None else motion_time,
+                        height=1., incoming_rp_deg=(0., 0.), allow_hold=allow_hold,
+                        settle_before_hold=True, push_direction_xy=(1., 0.),
+                    )
+
+                update(0., 0., .05)
+                update(.02, .01, .04)
+                update(.04, .009, -.004)
+                update(.05, x, vx, motion_time=.04)
+                self.assertFalse(h.reverse_handoff)
+                self.assertIsNone(h.anchor)
+
+                _, status = update(.06, x, vx)
+                self.assertTrue(status['position_handoff_reverse_handoff'])
+                self.assertFalse(h.complete)
+                np.testing.assert_allclose(h.anchor, [.01, .2, 1.])
+                update(.07, x, vx, motion_time=.06, allow_hold=True)
+                self.assertFalse(h.complete)
+                update(.08, x, vx, allow_hold=True)
+                self.assertTrue(h.complete)
+                h.reset()
+                self.assertFalse(h.reverse_handoff)
+
+    def test_reverse_after_the_normal_anchor_latches_still_bypasses_settling(self):
+        h = PositionHandoff(parameters(), {}, {}, scurve_brake_release=True)
+        for k in range(55):
+            h.update(
+                position=(0., 0., 1.), velocity=(0., 0., 0.), attitude_rpy=(0., 0., 0.),
+                angular_velocity=(0., 0., 0.), motion_position=(0., 0., 1.),
+                motion_velocity=(0., 0., 0.), timestamp=k*.01, motion_time=k*.01,
+                height=1., incoming_rp_deg=(0., 0.), allow_hold=False,
+                settle_before_hold=True, push_direction_xy=(1., 0.),
+            )
+        self.assertIsNotNone(h.anchor)
+        self.assertFalse(h.complete)
+        self.update(h, .55, mp=(-.001, 0., 1.), mv=(-.03, 0., 0.), allow_hold=False)
+        self.assertTrue(h.reverse_handoff)
+        self.assertFalse(h.complete)
+        self.update(h, .56, mp=(-.002, 0., 1.), mv=(-.03, 0., 0.), allow_hold=True)
+        self.assertTrue(h.complete)
+
     def test_scurve_unwinds_inherited_braking_with_a_longitudinal_jerk_budget(self):
         push = np.array([.6, .8])
         cross = np.array([-.8, .6])
@@ -269,7 +320,7 @@ class PositionHandoffTests(unittest.TestCase):
         self.assertLess(np.linalg.norm(v[:2]),.005)
         self.assertLess(max(np.maximum.accumulate(positions)-positions),.002)
 
-    def test_scurve_capture_resists_sustained_reverse_drift_while_waiting_to_settle(self):
+    def test_scurve_capture_resists_sustained_reverse_drift_while_waiting_for_ack(self):
         handoff = PositionHandoff(parameters(), {}, {}, scurve_brake_release=True)
         push = np.array([.6, .8])
         yaw = .7
@@ -297,7 +348,8 @@ class PositionHandoffTests(unittest.TestCase):
             position[:2] += velocity[:2]*dt
             along_positions.append(float(push @ (position[:2]-entry_xy)))
 
-        self.assertIsNone(handoff.anchor)
+        self.assertTrue(handoff.reverse_handoff)
+        self.assertGreaterEqual(float(push @ (handoff.anchor[:2]-entry_xy)), 0.)
         self.assertFalse(handoff.complete)
         self.assertGreater(status['position_handoff_backtrack_m'], .005)
         self.assertLess(max(np.maximum.accumulate(along_positions)-along_positions), .03)

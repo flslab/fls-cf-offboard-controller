@@ -34,6 +34,7 @@ DETECTION_TO_ORI_DELAY_S = 0.0
 
 # Keep the confirmed FC endpoint hold while waiting for synchronized inputs.
 HANDOFF_INPUT_WAIT_S = .10
+SCURVE_CAPTURE_DIRECTION_MIN_SPEED_M_S = .03
 
 
 def _number(value, name, *, positive=False):
@@ -449,6 +450,7 @@ def run_level_coast(owner, config):
     handoff_restore_ready_since = None
     handoff_input_wait_started = None
     handoff_envelope_waiting = False
+    scurve_capture_axis = None
     calibrated_config = apply_detection_calibration(
         deepcopy(config['wrench_interaction']), owner.drone_id,
         config.get('wrench_calibration_file', DEFAULT_CALIBRATION_PATH))
@@ -520,8 +522,10 @@ def run_level_coast(owner, config):
         if selector is not None and handoff_restore_requested and selector.ready(sample_now):
             if handoff_restore_ready_since is None:
                 handoff_restore_ready_since = state['time']
-            allow_hold = (state['time'] - handoff_restore_ready_since
-                          >= options['position_handoff']['max_sample_gap_s'])
+            since_ack = state['time'] - handoff_restore_ready_since
+            allow_hold = (since_ack > 0. if handoff.reverse_handoff else
+                          since_ack >= options['position_handoff']['max_sample_gap_s'])
+        previous_anchor = handoff.anchor
         target, capture_status = handoff.update(
             position=state['position'], velocity=state['velocity'],
             attitude_rpy=state['attitude_rpy'], angular_velocity=state['angular_velocity'],
@@ -529,8 +533,9 @@ def run_level_coast(owner, config):
             timestamp=state['time'], motion_time=motion_time, height=nominal[2],
             incoming_rp_deg=incoming, allow_hold=allow_hold, goal_m=impulse_capture_goal,
             settle_before_hold=settle_before_estimator_restore and not handoff_restore_requested,
-            push_direction_xy=(cycle.interaction_direction_xy
-                               if settle_before_estimator_restore else None))
+            push_direction_xy=scurve_capture_axis)
+        if handoff.anchor is not None and handoff.anchor is not previous_anchor:
+            owner.check_interaction_boundary(handoff.anchor)
         owner.check_interaction_boundary(target)
         return target, capture_status
 
@@ -552,12 +557,17 @@ def run_level_coast(owner, config):
                 # Send the compensated setpoint before requesting a new state view.
                 details = {'requested_estimator': 2, 'reason': 'position_capture_active'}
                 if settle_before_estimator_restore:
-                    owner.check_interaction_boundary(handoff.anchor)
                     details.update(
                         reason='position_capture_settled_on_estimator_3',
                         hold_position_m=handoff.anchor.tolist(),
                         vicon_motion_time=handoff.last_motion_time,
                     )
+                    if handoff.reverse_handoff:
+                        details.update(
+                            reason='position_capture_reverse_handoff',
+                            forward_speed_m_s=capture_status['position_handoff_forward_speed_m_s'],
+                            backtrack_m=capture_status['position_handoff_backtrack_m'],
+                        )
                 selector.request(False, time.monotonic())
                 handoff_restore_requested = True
                 owner._log_event('Level Coast Estimator Changed', details)
@@ -908,11 +918,20 @@ def run_level_coast(owner, config):
                 handoff_restore_ready_since = None
                 handoff_input_wait_started = None
                 handoff_envelope_waiting = False
+                scurve_capture_axis = None
             if (curve is not None and cycle.phase == 'coast' and cycle.level
                     and not curve.active and selector.ready(sample_now)):
                 # The event time is this confirmed release/dispatch epoch;
                 # Arduino ID is optional metadata for vel/model detectors.
                 release_options = {}
+                if settle_before_estimator_restore:
+                    # The firmware brakes the measured release motion. Lock that
+                    # direction even if a new force detection points elsewhere.
+                    scurve_capture_axis = cycle.interaction_direction_xy
+                    if stop_velocity is not None:
+                        release_speed = np.linalg.norm(stop_velocity[:2])
+                        if release_speed >= SCURVE_CAPTURE_DIRECTION_MIN_SPEED_M_S:
+                            scurve_capture_axis = stop_velocity[:2] / release_speed
                 if impulse_stop is not None:
                     request = impulse_stop.request(cycle.interaction_direction_xy, state['position'],
                                                    owner.bounds, impulse_release_sample)
@@ -1019,9 +1038,13 @@ def run_level_coast(owner, config):
                         incoming = incoming_attitude_command(owner.log_manager, state['time'], time.time(),
                             options['position_handoff']['max_command_age_s'],
                             state_cf_timestamp_ms=state.get('cf_timestamp_ms'))
-                    owner._log_event('Level Coast Position Capture Started', {
+                    details = {
                         'coast_command_mode': options['coast_command_mode'],
-                        'incoming_roll_pitch_deg': list(incoming)})
+                        'incoming_roll_pitch_deg': list(incoming),
+                    }
+                    if scurve_capture_axis is not None:
+                        details['capture_direction_xy'] = scurve_capture_axis.tolist()
+                    owner._log_event('Level Coast Position Capture Started', details)
                 position_command, position_status = capture_target(
                     state, motion_position, stop_velocity, vicon_time, sample_now, incoming)
                 if handoff.complete and cycle.phase == 'capture':

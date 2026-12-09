@@ -498,6 +498,36 @@ class LevelCoastLoopTests(unittest.TestCase):
         after_switch = next(d for name, d in events if name == 'Level Coast Position Capture Completed')
         self.assertEqual(after_switch['position_handoff_anchor_m'], before_switch['hold_position_m'])
 
+    def test_position_scurve_hands_off_on_vicon_reversal_using_locked_release_direction(self):
+        reversal_at = .45
+        estimator_delay = .03
+        control, commands, phases, _ = self.run_scenario(
+            'model', command_mode='position', coast_command_mode='scurve',
+            duration=.8, handoff_options={}, grace_start='release', grace_time=0.,
+            pressed_fn=lambda t: .08 <= t < .16,
+            speed_fn=lambda t: .12 if t >= .08 else 0.,
+            force_direction_fn=lambda t: [-1., 0., 0.],
+            vicon_velocity_fn=lambda t: [.12 if t < reversal_at else -.06, 0., 0.],
+            position_fn=lambda t: [.12*min(t, reversal_at)-.06*max(0., t-reversal_at), 0., 1.],
+            estimator_switch_at='detect', estimator_delay_s=estimator_delay,
+        )
+        capture = next(p for p in phases if p['phase'] == 'capture')
+        self.assertLess(capture['elapsed_s'], reversal_at)
+        self.assertEqual(capture['interaction_direction_xy'], [-1., 0.])
+        restore = next(t for t, estimator in control.curve_clock['requests'] if estimator == 2)
+        self.assertAlmostEqual(restore, reversal_at)
+        self.assertTrue(any(t == restore and name == 'send_position_setpoint'
+                            for t, name, _ in commands))
+        complete = next(p for p in phases if p['previous'] == 'capture' and p['phase'] == 'ready')
+        self.assertGreater(complete['elapsed_s'], restore + estimator_delay)
+        self.assertLess(complete['elapsed_s'], restore + estimator_delay + .05)
+        events = [call.args for call in control._log_event.call_args_list]
+        started = next(d for name, d in events if name == 'Level Coast Position Capture Started')
+        self.assertEqual(started['capture_direction_xy'], [1., 0.])
+        reversal = next(d for _, d in events if d.get('reason') == 'position_capture_reverse_handoff')
+        self.assertAlmostEqual(reversal['forward_speed_m_s'], -.06)
+        np.testing.assert_allclose(complete['hold_position_m'], [.12*reversal_at, 0., 1.])
+
     def test_new_contact_preempts_capture_and_discards_anchor_for_every_coast(self):
         for coast in ('position','orientation','scurve'):
             control,commands,phases,_=self.run_scenario(coast_command_mode=coast,

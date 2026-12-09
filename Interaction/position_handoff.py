@@ -10,6 +10,8 @@ import numpy as np
 from Interaction.position_follow import PositionVelocityFollower
 
 IMPULSE_ENDPOINT_ACCEL_CAP_M_S2 = .35
+REVERSE_HANDOFF_SPEED_M_S = .01
+REVERSE_HANDOFF_DISTANCE_M = .005
 
 DEFAULTS = {
     'enabled': True,
@@ -127,11 +129,12 @@ class PositionHandoff:
         self.started = self.last_time = self.last_motion_time = None
         self.anchor = self.goal = self.last_motion_velocity = self.initial_acceleration = None
         self.cross_axis = self.cross_target = None
-        self.push_axis = self.capture_along_m = None
+        self.push_axis = self.furthest_along_m = None
         self.brake_release_axis = None
         self.acceleration = np.zeros(2)
         self.measured_acceleration = np.zeros(2)
         self.settled_since = None
+        self.reverse_handoff = False
         self.complete = False
 
     @property
@@ -195,7 +198,7 @@ class PositionHandoff:
                         or not np.isclose(np.linalg.norm(direction), 1.)):
                     raise ValueError('Position handoff requires a unit XY push direction')
                 self.push_axis = direction.copy()
-                self.capture_along_m = float(direction @ mp[:2])
+                self.furthest_along_m = float(direction @ mp[:2])
                 self.cross_axis = np.array([-direction[1], direction[0]])
                 self.cross_target = float(np.dot(self.cross_axis, mp[:2]))
             rp = np.asarray(incoming_rp_deg, dtype=float)
@@ -225,12 +228,22 @@ class PositionHandoff:
             self.measured_acceleration += alpha*(acceleration-self.measured_acceleration)
             self.last_motion_time = motion_time
             self.last_motion_velocity = mv[:2].copy()
+        along = None if self.push_axis is None else float(self.push_axis @ mp[:2])
+        forward_speed = None if self.push_axis is None else float(self.push_axis @ mv[:2])
+        if (along is not None and not self.complete and not self.reverse_handoff
+                and (elapsed == 0. or motion_dt > 0.)):
+            self.furthest_along_m = max(self.furthest_along_m, along)
+            if (forward_speed < -REVERSE_HANDOFF_SPEED_M_S
+                    or self.furthest_along_m - along >= REVERSE_HANDOFF_DISTANCE_M):
+                anchor_xy = self.furthest_along_m*self.push_axis + self.cross_target*self.cross_axis
+                self.anchor = np.array([*anchor_xy, height])
+                self.reverse_handoff = True
+
         reference = self.goal if self.goal is not None else self.anchor
         position_error = np.zeros(2) if reference is None else reference[:2]-mp[:2]
         cross_error = (None if self.cross_axis is None else
                        self.cross_target - float(np.dot(self.cross_axis, mp[:2])))
-        backtrack = (None if self.push_axis is None else
-                     max(0., self.capture_along_m - float(self.push_axis @ mp[:2])))
+        backtrack = None if along is None else max(0., self.furthest_along_m - along)
         position_gain = decay*self.kp
         if reference is None and cross_error is not None:
             # Resist drift behind the handoff point while allowing forward motion.
@@ -278,7 +291,9 @@ class PositionHandoff:
             and np.linalg.norm(self.measured_acceleration) <= self.options['settle_acceleration_m_s2']
             and np.linalg.norm(self.acceleration) <= self.options['settle_acceleration_m_s2'])
         if not self.complete:
-            if stable and motion_dt > 0:
+            if self.reverse_handoff:
+                self.complete = allow_hold and motion_dt > 0.
+            elif stable and motion_dt > 0:
                 if self.settled_since is None:
                     self.settled_since = motion_time
                 if motion_time-self.settled_since >= self.options['settle_dwell_s']:
@@ -317,5 +332,7 @@ class PositionHandoff:
         if cross_error is not None:
             status['position_handoff_cross_error_m'] = cross_error
             status['position_handoff_backtrack_m'] = backtrack
+            status['position_handoff_forward_speed_m_s'] = forward_speed
+            status['position_handoff_reverse_handoff'] = self.reverse_handoff
             status['position_handoff_tilt_error_deg'] = tilt_error_deg.tolist()
         return target, status
