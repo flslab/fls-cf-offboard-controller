@@ -5,7 +5,7 @@ from threading import Lock
 import time
 
 
-PEAK_SPEED_M_S = 0.5
+PEAK_SPEED_M_S = 1
 CLEARANCE_M = 0.8
 PEER_PARK_RADIUS_M = 0.20
 TRACKING_RESERVE_M = 0.20
