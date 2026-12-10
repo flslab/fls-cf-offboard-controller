@@ -121,6 +121,18 @@ class PositionFollowerTests(unittest.TestCase):
                 PositionVelocityFollower(parameters(), {}).target(
                     [0., 0., 1.], [0., 0., 0.], 0., 1., 'contact', 1., motion_velocity=motion)
 
+    def test_inertial_contact_reference_uses_vicon_position_and_velocity(self):
+        follower = PositionVelocityFollower(parameters(), {})
+        target, log = follower.target(
+            [.2, 0., 1.], [.1, 0., 0.], 0., 1., 'contact', 1.,
+            motion_position=[.21, 0., 1.], motion_velocity=[.05, 0., 0.],
+            motion_reference=((.22, 0.), (.08, 0.)))
+        desired_velocity = .08 + follower.kp[0] * .01
+        fc_velocity_error = follower.kp[0] * (target[0] - .2) - .1
+        self.assertAlmostEqual(fc_velocity_error, desired_velocity - .05)
+        self.assertEqual(log['position_inertial_reference_xy_m'], [.22, 0.])
+        self.assertIsNone(log['position_velocity_retention_requested'])
+
     def test_large_vicon_motion_clips_braking_correction_not_ekf_compensation(self):
         f = PositionVelocityFollower(parameters(), {'contact_velocity_retention': .5})
         onboard, motion = [.01, .02, 0.], [.9, -.7, 0.]

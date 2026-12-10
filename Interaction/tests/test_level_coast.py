@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
@@ -1086,6 +1087,33 @@ class LevelCoastLoopTests(unittest.TestCase):
                     self.assertEqual(any(c.args[0] == 'Impulse Position Correction Skipped'
                         for c in events), not valid_identity)
 
+    def test_mass_emulation_dispatches_both_contact_modes_and_hands_off_impulse(self):
+        for mass in (.089, .356):
+            with self.subTest(mass=mass):
+                control, _, phases, _ = self.run_scenario(
+                    'model', duration=.45, coast_command_mode='scurve', handoff_options={},
+                    estimator_switch_at='never', scurve_completion_s=1., push_mass_kg=mass,
+                    pressed_fn=lambda t: .08 <= t < .20,
+                    speed_fn=lambda t: .08 if .08 <= t < .24 else 0.)
+                contact = next(p for p in phases if p['phase'] == 'contact')
+                handoff = next(c.args[1] for c in control._log_event.call_args_list
+                               if c.args[0] == 'Firmware Post-Release Brake Handoff')
+                self.assertGreater(handoff['impulse_ns'], 0.)
+                self.assertGreater(handoff['stop_distance_m'], 0.)
+                integrated_speed = handoff['impulse_ns'] / mass
+                if mass < .17:
+                    self.assertEqual(contact['command_mode'], 'position_follow')
+                    reference = [row for row in control.log_manager.groups['wrench_observer']
+                                 if 'position_inertial_reference_xy_m' in row]
+                    self.assertGreater(reference[-1]['position_inertial_reference_xy_m'][0],
+                                       reference[0]['position_inertial_reference_xy_m'][0])
+                    self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], .08 + integrated_speed)
+                    control.cf.send_packet.assert_not_called()
+                else:
+                    self.assertEqual(contact['command_mode'], 'firmware_push_render')
+                    self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], integrated_speed)
+                    control.cf.send_packet.assert_called()
+
     def run_scenario(self, detector='potentiometer', *, duration=.85, fault=None,
                      grace_start='speed_threshold', grace_time=.10,
                      pressed_fn=None, speed_fn=None, follow_yaw=False,
@@ -1098,7 +1126,8 @@ class LevelCoastLoopTests(unittest.TestCase):
                      curve_fault=None, estimator_switch_at=None, force_config=None,
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
-                     initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None):
+                     initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None,
+                     push_mass_kg=None):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1123,10 +1152,17 @@ class LevelCoastLoopTests(unittest.TestCase):
             config['level_coast']['coast_command_mode'] = coast_command_mode
         if position_options is not None:
             config['level_coast']['position_control'] = position_options
+        bounds = dict(x_min=-1, x_max=1, y_min=-1, y_max=1, z_min=.3, z_max=2)
         if coast_command_mode == 'scurve':
             config['wrench_interaction_profile'] = 'level_coast'
             config['wrench_interaction'].pop('firmware_auto_brake')
-            config = resolve_mission_profiles({'Interaction': {'config': config}})['Interaction']['config']
+            if push_mass_kg is not None:
+                config['level_coast']['push_mass_emulation'] = True
+                config['wrench_interaction'].update(force_estimator='specific_force', firmware_auto_brake={
+                    'impulse_stop': {'mass_kg': push_mass_kg, 'friction_mu': .03,
+                                     'max_distance_m': .65, 'boundary_margin_m': .2}})
+            config = resolve_mission_profiles({'Interaction': {'config': config},
+                                               'boundary_limits': bounds})['Interaction']['config']
         if force_config is not None:
             config['wrench_interaction'].update(force_config)
         if impulse_edge is not None:
@@ -1138,10 +1174,21 @@ class LevelCoastLoopTests(unittest.TestCase):
         control.ctrl_rate = 100
         control.mission = {'Interaction': {'config': config},
                            'drones': {'lb11': {'target': [0, 0, 1, target_yaw]}}}
-        control.bounds = dict(x_min=-1, x_max=1, y_min=-1, y_max=1, z_min=.3, z_max=2)
+        control.bounds = bounds
         control.lo_commander = FakeCommander()
         control.hl_commander = FakeCommander()
         control.cf = SimpleNamespace(param=SimpleNamespace(set_value=Mock(), set_value_raw=Mock()))
+        mass_telemetry = nullcontext()
+        if push_mass_kg is not None:
+            from Interaction.push_force_rendering import configuration as push_force_configuration
+            control.mission['boundary_limits'] = bounds
+            control.cf.send_packet = Mock()
+            control.cf._push_force_rendering = push_force_configuration(config['level_coast'])
+            mass_telemetry = patch('Interaction.level_coast.SpecificForceTelemetry', return_value=SimpleNamespace(
+                diagnostics={}, config={'max_sample_age_s': .1},
+                read=lambda _logs, state, _now: dict(
+                    imu_timestamp=state['time'], specific_force_body_m_s2=[0., 0., 9.81],
+                    gyro_body_rad_s=[0., 0., 0.])))
         control.cf._offboard_yaw_damping_active = False
         curve_clock = {'start': None, 'estimator': 2, 'requested': 2, 'due': 0.,
                        'releases': [], 'requests': [], 'closed': 0}
@@ -1348,7 +1395,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                     'capture_age':StaleLocalizationError, 'vicon_timeout': ViconMotionUnavailable}
         if fault == 'target':
             control.bounds['x_max'] = .05
-        with patch('Interaction.level_coast.time.time', side_effect=lambda:1000.+clock['t']), \
+        with mass_telemetry, patch('Interaction.level_coast.time.time', side_effect=lambda:1000.+clock['t']), \
                 patch('Interaction.level_coast.DETECTION_TO_ORI_DELAY_S', ori_delay), \
                 patch('Interaction.level_coast.time.monotonic', side_effect=lambda:clock['t']), \
                 patch('Interaction.level_coast.apply_detection_calibration', side_effect=lambda c,*_:c), \

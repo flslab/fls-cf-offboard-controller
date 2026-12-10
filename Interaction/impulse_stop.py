@@ -53,6 +53,41 @@ def configuration(mission):
     return options
 
 
+def apply_push_mass_emulation(mission):
+    """Resolve the contact policy before logging and grounded preparation."""
+    config = mission.get('Interaction', {}).get('config', {})
+    level = config.get('level_coast') or {}
+    enabled = level.get('push_mass_emulation', False)
+    if type(enabled) is not bool:
+        raise ValueError('level_coast.push_mass_emulation must be boolean')
+    if not enabled:
+        return
+    if (config.get('behavior') != 'level_coast'
+            or level.get('coasting_enabled', True) is not True
+            or level.get('translation_horizontal_only', True) is not True):
+        raise ValueError('push_mass_emulation requires horizontal level_coast with coasting enabled')
+    impulse = configuration(mission)
+    if impulse is None:
+        raise ValueError('push_mass_emulation requires firmware_auto_brake.impulse_stop')
+    airframe_mass = config['wrench_interaction'].get('mass')
+    if type(airframe_mass) not in (int, float) or not math.isfinite(airframe_mass) or airframe_mass <= 0:
+        raise ValueError('push_mass_emulation requires a positive wrench_interaction.mass')
+    render = level.pop('push_force_rendering', None)
+    if render is None:
+        render = {}
+    if not isinstance(render, dict) or render.get('airframe_mass_kg', airframe_mass) != airframe_mass:
+        raise ValueError('push_mass_emulation requires matching observer and push-render airframe masses')
+    added_mass = impulse['mass_kg'] - airframe_mass
+    level['command_mode'] = 'position' if added_mass < 0 else 'orientation'
+    if added_mass > 0:
+        from Interaction.push_force_rendering import configuration as render_configuration
+        level['push_force_rendering'] = {
+            **render, 'airframe_mass_kg': airframe_mass, 'inertia_kg': added_mass,
+            'constant_force_n': 0., 'stiffness_n_m': 0., 'damping_n_s_m': 0.,
+        }
+        render_configuration(level)
+
+
 def virtual_stop(speed, mass, friction, air_drag):
     """Integrate dv/dt = -friction - (air_drag/mass) * v**2 to rest."""
     distance = speed * speed / (2 * friction)
@@ -76,6 +111,23 @@ class ImpulseStop:
         self.last = None
         self.intervals = 0
         self.incomplete = False
+        self.motion_direction = None
+
+    def start_motion(self, position, velocity, direction):
+        """Seed the in-contact inertial reference at confirmed contact."""
+        self.motion_origin = tuple(map(float, position[:2]))
+        self.motion_direction = tuple(map(float, direction))
+        self.motion_speed = sum(float(v) * d for v, d in zip(velocity, self.motion_direction))
+        self.motion_distance = 0.
+
+    def motion_reference(self, time_s):
+        if (self.motion_direction is None or self.last is None or self.incomplete
+                or time_s is None or not 0 <= time_s - self.last[0] <= self.max_gap_s):
+            return None
+        return (
+            tuple(p + d * self.motion_distance for p, d in zip(self.motion_origin, self.motion_direction)),
+            tuple(d * self.motion_speed for d in self.motion_direction),
+        )
 
     def sample(self, time_s, force):
         force_xy = tuple(map(float, force[:2]))
@@ -89,6 +141,13 @@ class ImpulseStop:
             if dt <= self.max_gap_s:
                 for axis in range(2):
                     self.impulse[axis] += .5 * (previous_force[axis] + force_xy[axis]) * dt
+                if self.motion_direction is not None and not self.incomplete:
+                    mass = self.options['mass_kg']
+                    a0 = sum(f * d for f, d in zip(previous_force, self.motion_direction)) / mass
+                    a1 = sum(f * d for f, d in zip(force_xy, self.motion_direction)) / mass
+                    # Integrate the same piecewise-linear force used for impulse.
+                    self.motion_distance += self.motion_speed * dt + (2 * a0 + a1) * dt**2 / 6
+                    self.motion_speed += .5 * (a0 + a1) * dt
                 self.intervals += 1
             else:
                 self.incomplete = True
@@ -104,7 +163,7 @@ class ImpulseStop:
         impulse = max(0., sum(float(value) * axis for value, axis in zip(self.impulse, direction)))
         mass = self.options['mass_kg']
         air_drag = self.options.get('air_drag_kg_per_m', 0.)
-        speed = impulse / mass
+        speed = impulse / mass if self.motion_direction is None else max(0., self.motion_speed)
         raw_distance, virtual_duration = virtual_stop(
             speed, mass, self.options['friction_decel_m_s2'], air_drag)
         margin = self.options['boundary_margin_m']

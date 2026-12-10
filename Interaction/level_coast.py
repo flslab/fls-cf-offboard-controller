@@ -413,6 +413,10 @@ def run_level_coast(owner, config):
         configuration as impulse_stop_configuration,
     )
     impulse_options = impulse_stop_configuration(owner.mission)
+    mass_emulation = options.get('push_mass_emulation', False)
+    if mass_emulation and impulse_options is None:
+        raise ValueError('push_mass_emulation requires an impulse stop mission')
+    inertial_motion = mass_emulation and options['command_mode'] == 'position'
     settle_before_estimator_restore = (
         switch_estimators and handoff_enabled and options['command_mode'] == 'position'
         and impulse_options is None
@@ -504,7 +508,8 @@ def run_level_coast(owner, config):
             'velocity_release_threshold' if not options['coasting_enabled'] and options['detection_method'] == 'vel'
             else 'confirmed_release' if not options['coasting_enabled']
             else 'curve_complete' if scurve_coast else 'velocity_threshold'),
-        'vicon_velocity_age_limit_s': None,
+        'vicon_velocity_age_limit_s': (options['position_handoff']['max_vicon_skew_s']
+                                       if inertial_motion else None),
         'position_motion_velocity_source': 'vicon_position_kf',
         'position_pid_velocity_source': 'crazyflie_state_estimate',
     }, name='Level Coast Config')
@@ -764,9 +769,14 @@ def run_level_coast(owner, config):
                         'stop_velocity_m_s': stop_velocity.tolist(), 'stop_velocity_time': vicon_time,
                         'stop_velocity_state_skew_s': vicon_skew}
             elif position_motion or legacy_coast_motion:
-                stop_velocity, vicon_time, vicon_skew = (
-                    owner._vicon_velocity_reference_for_onboard_state(
-                        state, max_time_skew_s=None))
+                if inertial_motion and position_motion:
+                    motion_position, stop_velocity, vicon_time, vicon_skew = (
+                        owner._vicon_motion_reference_for_onboard_state(
+                            state, max_time_skew_s=options['position_handoff']['max_vicon_skew_s']))
+                else:
+                    stop_velocity, vicon_time, vicon_skew = (
+                        owner._vicon_velocity_reference_for_onboard_state(
+                            state, max_time_skew_s=None))
                 stop_reference = {
                     'stop_velocity_source': 'vicon_position_kf',
                     'stop_velocity_m_s': stop_velocity.tolist(),
@@ -876,6 +886,9 @@ def run_level_coast(owner, config):
                 if changed and cycle.phase == 'contact':
                     impulse_stop.begin()
                     impulse_release_sample = None
+                    if inertial_motion and cycle.interaction_direction_xy is not None:
+                        impulse_stop.start_motion(
+                            motion_position, stop_velocity, cycle.interaction_direction_xy)
                 if cycle.phase == 'contact' or (previous == 'contact' and released):
                     imu_time = imu_inputs.get('imu_timestamp')
                     if pipeline.last_impulse_ready:
@@ -1024,12 +1037,20 @@ def run_level_coast(owner, config):
                 if command_mode == 'position_follow' or capture_position:
                     if stop_velocity is None:
                         raise StaleLocalizationError('Position following requires checked Vicon velocity')
+                    reference = None
+                    if inertial_motion and cycle.phase == 'contact':
+                        reference = impulse_stop.motion_reference(imu_inputs.get('imu_timestamp'))
+                        if reference is not None:
+                            owner.check_interaction_boundary((*reference[0], float(nominal[2])))
                     position_command, position_status = position_follower.target(
                         state['position'], state['velocity'], state['attitude_rpy'][2],
                         state['time'], cycle.phase if cycle.level else 'coast', nominal[2],
-                        capture=capture_position, motion_velocity=stop_velocity)
+                        capture=capture_position, motion_velocity=stop_velocity,
+                        motion_position=motion_position, motion_reference=reference)
                     position_status['position_motion_velocity_source'] = 'vicon_position_kf'
                     position_status['position_pid_velocity_source'] = 'crazyflie_state_estimate'
+                    if inertial_motion and cycle.phase == 'contact':
+                        position_status['position_inertial_reference_active'] = reference is not None
                     owner.check_interaction_boundary(position_command)
                     if not cycle.level:
                         # Freeze the Vicon stop projection with the onboard

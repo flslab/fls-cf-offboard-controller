@@ -10,6 +10,7 @@ import numpy as np
 from Interaction.position_follow import PositionVelocityFollower
 
 IMPULSE_ENDPOINT_ACCEL_CAP_M_S2 = .35
+IMPULSE_ENDPOINT_POSITION_TOLERANCE_M = .010
 REVERSE_HANDOFF_SPEED_M_S = .01
 REVERSE_HANDOFF_DISTANCE_M = .005
 
@@ -283,9 +284,10 @@ class PositionHandoff:
             # A stationary craft can need a small trim to hold position.
             # The acceleration and angular-rate limits still apply.
             tilt_error_deg -= nominal_pr_deg[::-1]
+        position_tolerance_m = IMPULSE_ENDPOINT_POSITION_TOLERANCE_M if self.goal is not None else .025
         stable = ((allow_hold or settle_before_hold) and fraction == 1.
             and np.linalg.norm(mv[:2]) <= self.options['settle_speed_m_s']
-            and (reference is None or np.linalg.norm(position_error) <= .025)
+            and (reference is None or np.linalg.norm(position_error) <= position_tolerance_m)
             and np.linalg.norm(tilt_error_deg) <= self.options['settle_tilt_deg']
             and np.linalg.norm(np.degrees(rates[:2])) <= self.options['settle_rate_deg_s']
             and np.linalg.norm(self.measured_acceleration) <= self.options['settle_acceleration_m_s2']
