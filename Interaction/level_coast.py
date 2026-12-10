@@ -409,7 +409,8 @@ def run_level_coast(owner, config):
     handoff_enabled = (options['coasting_enabled'] and options['smooth_hover_transition']
                        and options['position_handoff']['enabled'])
     from Interaction.impulse_stop import (
-        IMPULSE_MAX_SAMPLE_GAP_S, ImpulseStop, configuration as impulse_stop_configuration,
+        IMPULSE_EDGE_WAIT_S, IMPULSE_MAX_SAMPLE_GAP_S, ImpulseStop,
+        configuration as impulse_stop_configuration,
     )
     impulse_options = impulse_stop_configuration(owner.mission)
     settle_before_estimator_restore = (
@@ -776,6 +777,22 @@ def run_level_coast(owner, config):
             curve_completed = curve.poll(sample_now) if curve is not None else False
             firmware_capture_done = (curve_completed and curve.distance_controlled
                                      and curve.endpoint_tracking)
+            impulse_correction = None
+            if firmware_capture_done and handoff is not None and cycle.phase == 'coast' and not started:
+                if vicon_unavailable is None:
+                    impulse_correction = curve.position_correction(
+                        state['position'], motion_position, float(nominal[2]), time.time())
+                if impulse_correction is None:
+                    if sample_now - curve.hold_confirmed_at < IMPULSE_EDGE_WAIT_S:
+                        # Keep the FC hold while a matching capture packet arrives.
+                        curve_completed = firmware_capture_done = False
+                    else:
+                        owner._log_event('Impulse Position Correction Skipped', {
+                            'reason': ('vicon_unavailable' if vicon_unavailable is not None
+                                       else 'firmware_endpoint_telemetry_unavailable'),
+                            'session_id': curve.session, 'sequence': curve.sequence})
+                elif impulse_correction['remaining_distance_m'] > 0.:
+                    firmware_capture_done = False
             curve_capture_incoming = None
             if (curve_completed and not firmware_capture_done
                     and handoff is not None and not handoff.active
@@ -829,12 +846,17 @@ def run_level_coast(owner, config):
                 else:
                     handoff_envelope_waiting = False
                 handoff_input_wait_started = None
-            # Direct hold captures current FC XY instead of a projected endpoint.
-            # The firmware curve and estimator-restoration acknowledgement still finish first.
+            # A Pi correction uses the Vicon goal; firmware-only holds keep the
+            # acknowledged FC setpoint.
             curve_hold = (curve.hold_notice['hold_position_m']
                           if curve_completed and options['smooth_hover_transition'] else None)
             if curve_hold is not None and curve.distance_controlled:
-                impulse_capture_goal = curve_hold
+                if impulse_correction is not None and not firmware_capture_done:
+                    impulse_capture_goal = impulse_correction['goal_m']
+                    owner.check_interaction_boundary(impulse_capture_goal)
+                    owner._log_event('Impulse Position Correction Started', impulse_correction)
+                else:
+                    impulse_capture_goal = curve_hold
             changed = cycle.update(
                 state['position'], state['velocity'], sample_now,
                 armed=gate.armed and yaw_ready and hover_ready, started=started, released=released,

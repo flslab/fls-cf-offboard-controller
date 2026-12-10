@@ -6,11 +6,13 @@ Only the firmware's matching terminal notice can complete an accepted curve.
 """
 
 import errno
+import math
 import threading
 import time
 from uuid import uuid4
 
 from Interaction.firmware_parameter_confirmation import confirm_firmware_mode_parameters
+from Interaction.impulse_stop import IMPULSE_EDGE_WAIT_S
 from Interaction.post_release_firmware_control_event import (
     FirmwareBrakeMonitor, FirmwareBrakeMonitorError, FirmwareHoldNotification,
     FirmwareReleaseRejectedError, handoff_pi_release_to_firmware,
@@ -105,6 +107,8 @@ class FirmwareSCurveCoast:
         self.completion = None
         self.monitor = None
         self.hold_notice = None
+        self.hold_confirmed_at = None
+        self.impulse_heading_rad = None
         self.started_at = None
         self.active = False
         self.distance_controlled = False
@@ -164,6 +168,8 @@ class FirmwareSCurveCoast:
         owner._translation_high_level_active = True
         self.active = True
         self.distance_controlled = impulse_request is not None
+        self.impulse_heading_rad = (None if impulse_request is None
+                                    else impulse_request['stop_heading_rad'])
         self.hold_notice = None
         owner._log_event('Firmware Post-Release Brake Handoff', {
             **event, **(impulse_request or {}), **jerking, 'brake_mode': 'scurve'})
@@ -193,6 +199,7 @@ class FirmwareSCurveCoast:
                 self.completion.__exit__(None, None, None)
                 self.completion = None
                 self.hold_notice = notice
+                self.hold_confirmed_at = now
                 if not self.defer_estimator_restore:
                     self.selector.request(False, now)
                 endpoint_tracking = self.distance_controlled and self.endpoint_tracking
@@ -208,6 +215,35 @@ class FirmwareSCurveCoast:
             raise RuntimeError('S-curve firmware left terminal hold before position handoff')
         return result['hold_confirmed'] and (self.defer_estimator_restore or self.selector.ready(now))
 
+    def position_correction(self, position, motion_position, height, now_wall_s):
+        """Map the measured remaining impulse travel into a Vicon XY goal."""
+        packet, age = self.owner.log_manager.get_nearest_group_log_data('IMPULSE_EDGE', now_wall_s)
+        if (packet is None or age is None or age > IMPULSE_EDGE_WAIT_S
+                or packet.get('prTerm.session') != self.session
+                or packet.get('prTerm.seq') != self.sequence
+                or packet.get('prTerm.impValid') != 1
+                or packet.get('prTerm.impStatus') != 1):
+            return None
+
+        target = packet.get('prTerm.impTarget')
+        at_hold = packet.get('prTerm.impAlong')
+        if (target is None or at_hold is None or not math.isfinite(target)
+                or not math.isfinite(at_hold) or target <= 0.):
+            return None
+
+        axis = (math.cos(self.impulse_heading_rad), math.sin(self.impulse_heading_rad))
+        # impAlong is latched at firmware hold. Advance it by the onboard
+        # displacement since that hold, before the estimator view is restored.
+        hold_position = self.hold_notice['hold_position_m']
+        since_hold = sum(a * (p - h) for a, p, h in zip(axis, position, hold_position))
+        along = at_hold + since_hold
+        remaining = max(0., target - along)
+        goal = [motion_position[i] + axis[i] * remaining for i in range(2)] + [height]
+        return {'session_id': self.session, 'sequence': self.sequence,
+                'target_distance_m': target, 'distance_at_firmware_hold_m': at_hold,
+                'distance_at_pi_takeover_m': along, 'remaining_distance_m': remaining,
+                'goal_m': goal}
+
     def cancel(self):
         # The next LL packet takes control and cancels the FC plan. Merely
         # unregistering this listener is not an ownership transfer.
@@ -217,6 +253,8 @@ class FirmwareSCurveCoast:
         self.active = False
         self.distance_controlled = False
         self.hold_notice = None
+        self.hold_confirmed_at = None
+        self.impulse_heading_rad = None
         self.sequence = (self.sequence + 1) & 0xFFFF
         if not self.sequence:
             self.session = uuid4().int & 0xFFFFFFFF

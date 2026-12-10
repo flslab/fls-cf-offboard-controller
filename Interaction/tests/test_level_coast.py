@@ -1055,6 +1055,37 @@ class LevelCoastLoopTests(unittest.TestCase):
             self.run_scenario(coast_command_mode='scurve', release_rejection=(7, 6),
                               pressed_fn=lambda t: .08 <= t < .16)
 
+    def test_impulse_endpoint_handoff_sends_only_forward_rpi_correction(self):
+        request = {'stop_heading_rad': 0., 'stop_distance_m': .4, 'stop_limit_m': .8}
+        for along, valid_identity in ((.27, True), (.31, True), (.27, False)):
+            with self.subTest(along=along, valid_identity=valid_identity), patch(
+                    'Interaction.impulse_stop.configuration', return_value={'endpoint_tracking': True}), patch(
+                    'Interaction.impulse_stop.ImpulseStop.request', return_value=request):
+                control, commands, _, _ = self.run_scenario('model',
+                    coast_command_mode='scurve', handoff_options={}, duration=1.2,
+                    pressed_fn=lambda t: .08 <= t < .16, speed_fn=lambda t: 0.,
+                    position_fn=lambda t: [.25, .1, 1.],
+                    impulse_edge=(along, valid_identity))
+                events = control._log_event.call_args_list
+                completed = next(c.args[1] for c in events if c.args[0] == 'Level Coast S-Curve Completed')
+                self.assertEqual(completed['completion_condition'], 'impulse_endpoint_handoff')
+                corrections = [c.args[1] for c in events if c.args[0] == 'Impulse Position Correction Started']
+                hold_time = control.curve_clock['start'] + .12
+                after_hold = [args for t, name, args in commands
+                              if t >= hold_time and name == 'send_position_setpoint']
+                if valid_identity and along < .30:
+                    self.assertEqual(len(corrections), 1)
+                    self.assertAlmostEqual(corrections[0]['remaining_distance_m'], .03)
+                    np.testing.assert_allclose(corrections[0]['goal_m'], [.28, .1, 1.])
+                    self.assertTrue(any(args[0] > .25 for args in after_hold))
+                else:
+                    self.assertEqual(corrections, [])
+                    self.assertEqual(after_hold, [])
+                    self.assertTrue(any(c.args[0] == 'Level Coast Position Capture Completed'
+                        and c.args[1]['capture_owner'] == 'firmware' for c in events))
+                    self.assertEqual(any(c.args[0] == 'Impulse Position Correction Skipped'
+                        for c in events), not valid_identity)
+
     def run_scenario(self, detector='potentiometer', *, duration=.85, fault=None,
                      grace_start='speed_threshold', grace_time=.10,
                      pressed_fn=None, speed_fn=None, follow_yaw=False,
@@ -1067,7 +1098,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                      curve_fault=None, estimator_switch_at=None, force_config=None,
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
-                     initial_motion_options=None, vicon_unavailable_fn=None):
+                     initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1098,6 +1129,8 @@ class LevelCoastLoopTests(unittest.TestCase):
             config = resolve_mission_profiles({'Interaction': {'config': config}})['Interaction']['config']
         if force_config is not None:
             config['wrench_interaction'].update(force_config)
+        if impulse_edge is not None:
+            config['wrench_interaction']['firmware_auto_brake']['impulse_stop'] = {'endpoint_tracking': True}
         original = copy.deepcopy(config)
         clock = {'t': 0.}
         control = InteractionsControl.__new__(InteractionsControl)
@@ -1165,7 +1198,8 @@ class LevelCoastLoopTests(unittest.TestCase):
                     pass
                 def wait(self, _):
                     if clock['t'] >= curve_clock['start'] + scurve_completion_s:
-                        return dict(**self.identity, hold_position_m=[.25, .1, 1.], hold_yaw_rad=0.)
+                        return dict(**self.identity, hold_position_m=[.25, .1, 1.], hold_yaw_rad=0.,
+                                    firmware_hold_us_mod32=1234)
         if 'position' in (command_mode, coast_command_mode) or handoff_options is not None:
             from Interaction.tests.test_position_follow import parameters
             control.cf._offboard_position_pid = SimpleNamespace(prepared=fault != 'pid', parameters=parameters())
@@ -1200,9 +1234,18 @@ class LevelCoastLoopTests(unittest.TestCase):
         if handoff_options is not None:
             original_nearest = control.log_manager.get_nearest_group_log_data
             original_latest = control.log_manager.get_latest_group_log_time
-            control.log_manager.get_nearest_group_log_data = lambda group, stamp: (
-                ({'controller.roll': 0., 'controller.pitch': 0., 'time': 1000.+clock['t']}, 0.)
-                if group == 'POSITION_HANDOFF' else original_nearest(group, stamp))
+            def nearest(group, stamp):
+                if group == 'POSITION_HANDOFF':
+                    return {'controller.roll': 0., 'controller.pitch': 0., 'time': 1000.+clock['t']}, 0.
+                if group == 'IMPULSE_EDGE' and impulse_edge is not None:
+                    along, valid_identity = impulse_edge
+                    _, event = curve_clock['releases'][-1]
+                    return {'prTerm.session': event['session_id'],
+                            'prTerm.seq': event['sequence'] - int(not valid_identity),
+                            'prTerm.impTarget': .30, 'prTerm.impAlong': along,
+                            'prTerm.impStatus': 1, 'prTerm.impValid': 1}, 0.
+                return original_nearest(group, stamp)
+            control.log_manager.get_nearest_group_log_data = nearest
             control.log_manager.get_latest_group_log_time = lambda group: (
                 1000.+clock['t'] if group == 'POSITION_HANDOFF' else original_latest(group))
         control._log_event = Mock()

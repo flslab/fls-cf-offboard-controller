@@ -4,6 +4,8 @@ import math
 from Interaction.position_handoff import handoff_enabled
 
 IMPULSE_MAX_SAMPLE_GAP_S = .05
+IMPULSE_EDGE_PERIOD_MS = 100
+IMPULSE_EDGE_WAIT_S = 3 * IMPULSE_EDGE_PERIOD_MS / 1000
 GRAVITY_M_S2 = 9.81
 
 
@@ -148,7 +150,7 @@ def log_groups(mission):
             'impSpeed': 'uint16_t', 'impPeak': 'uint16_t', 'impStatus': 'uint8_t',
             'impValid': 'uint8_t',
         }
-        groups['IMPULSE_EDGE'] = {'log_period_ms': 100, **{
+        groups['IMPULSE_EDGE'] = {'log_period_ms': IMPULSE_EDGE_PERIOD_MS, **{
             'prTerm.' + key: {'type': kind, 'data': []} for key, kind in edge_fields.items()
         }}
     return groups
