@@ -1119,6 +1119,28 @@ class LevelCoastLoopTests(unittest.TestCase):
                     self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], integrated_speed)
                     control.cf.send_packet.assert_called()
 
+    def test_direct_pwm_replay_sends_extended_contact_commands_and_hands_off(self):
+        import struct
+
+        control, _, phases, _ = self.run_scenario(
+            'model', duration=.45, coast_command_mode='scurve', handoff_options={},
+            estimator_switch_at='never', scurve_completion_s=1., push_mass_kg=.356,
+            pwm_replay_options={'profile': 'slide10_push1', 'torque_to_pwm_ratio': 8.},
+            pressed_fn=lambda t: .08 <= t < .20,
+            speed_fn=lambda t: .08 if .08 <= t < .24 else 0.,
+            force_direction_fn=lambda t: [0., 1., 0.])
+        contact = next(phase for phase in phases if phase['phase'] == 'contact')
+        self.assertEqual(contact['command_mode'], 'firmware_direct_pwm')
+        packets = [struct.unpack('<BffffHH', call.args[0].data)
+                   for call in control.cf.send_packet.call_args_list]
+        self.assertGreater(len(packets), 2)
+        self.assertTrue(all(packet[:3] == (12, 0., 1.) for packet in packets))
+        self.assertTrue(any(packet[4] > 0. for packet in packets))
+        self.assertEqual([packet[5] for packet in packets], [1] * len(packets))
+        self.assertEqual([packet[6] for packet in packets], list(range(1, len(packets) + 1)))
+        self.assertEqual(len(control.curve_clock['releases']), 1)
+        self.assertEqual(control.cf._direct_pwm_replay.status, 'idle')
+
     def run_scenario(self, detector='potentiometer', *, duration=.85, fault=None,
                      grace_start='speed_threshold', grace_time=.10,
                      pressed_fn=None, speed_fn=None, follow_yaw=False,
@@ -1132,7 +1154,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
                      initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None,
-                     push_mass_kg=None, push_assist_limit=None):
+                     push_mass_kg=None, push_assist_limit=None, pwm_replay_options=None):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1172,6 +1194,8 @@ class LevelCoastLoopTests(unittest.TestCase):
                                                'boundary_limits': bounds})['Interaction']['config']
         if force_config is not None:
             config['wrench_interaction'].update(force_config)
+        if pwm_replay_options is not None:
+            config['level_coast']['direct_pwm_replay'] = pwm_replay_options
         if impulse_edge is not None:
             config['wrench_interaction']['firmware_auto_brake']['impulse_stop'] = {'endpoint_tracking': True}
         original = copy.deepcopy(config)
@@ -1191,8 +1215,11 @@ class LevelCoastLoopTests(unittest.TestCase):
             control.mission['boundary_limits'] = bounds
             control.cf.send_packet = Mock()
             control.cf._push_force_rendering = push_force_configuration(config['level_coast'])
+            if pwm_replay_options is not None:
+                from Interaction.direct_pwm_replay import DirectPwmReplay, configuration as pwm_config
+                control.cf._direct_pwm_replay = DirectPwmReplay(pwm_config(config, control.cf._push_force_rendering))
             mass_telemetry = patch('Interaction.level_coast.SpecificForceTelemetry', return_value=SimpleNamespace(
-                diagnostics={}, config={'max_sample_age_s': .1},
+                diagnostics={'imu_age_s': 0.} if pwm_replay_options is not None else {}, config={'max_sample_age_s': .1},
                 read=lambda _logs, state, _now: dict(
                     imu_timestamp=state['time'], specific_force_body_m_s2=[0., 0., 9.81],
                     gyro_body_rad_s=[0., 0., 0.])))

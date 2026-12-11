@@ -2613,12 +2613,16 @@ class Controller:
 
         translation = (self.mission or {}).get('Interaction', {}).get('config', {})
         if translation.get('behavior') == 'level_coast':
+            from Interaction.direct_pwm_replay import configuration as pwm_replay_configuration, prepare as prepare_pwm_replay
             from Interaction.push_force_rendering import configuration, prepare
             push_force = configuration(translation.get('level_coast') or {})
+            pwm_replay = pwm_replay_configuration(translation, push_force)
             if push_force is not None:
                 if self.args.controller_type != 'pid':
                     raise ValueError('FC push rendering requires the PID controller')
                 prepare(self.cf, push_force)
+            if pwm_replay is not None:
+                prepare_pwm_replay(self.cf, pwm_replay)
 
         self._prepare_offboard_yaw_damping()
         self._prepare_offboard_position_control()

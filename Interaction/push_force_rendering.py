@@ -73,7 +73,19 @@ def send(cf, direction, height):
 
 def log_groups(mission):
     config = (mission or {}).get('Interaction', {}).get('config', {})
-    if config.get('behavior') != 'level_coast' or configuration(config.get('level_coast') or {}) is None:
+    if config.get('behavior') != 'level_coast':
+        return {}
+    level = config.get('level_coast') or {}
+    settings = configuration(level)
+    if level.get('direct_pwm_replay') is not None:
+        from Interaction.direct_pwm_replay import configuration as pwm_configuration
+        pwm_configuration(config, settings)
+        fields = {'pwmActive': 'uint8_t', 'pwmLimited': 'uint8_t', 'pwmSession': 'uint16_t',
+                  'pwmSequence': 'uint16_t', 'pwmOppN': 'float', 'pwmRollDeg': 'float',
+                  'pwmTorqueNm': 'float', 'pwmDiff': 'float'}
+        return {'PUSH_PWM': {'log_period_ms': 20, **{
+            'pushRender.' + field: {'type': kind, 'data': []} for field, kind in fields.items()}}}
+    if settings is None:
         return {}
     fields = {'active': 'uint8_t', 'resist': 'float', 'alongV': 'float', 'crossP': 'float',
               'roll': 'float', 'pitch': 'float'}

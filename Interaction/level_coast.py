@@ -27,6 +27,7 @@ from Interaction.initial_y_motion import InitialYMotion, validate_initial_motion
 from Interaction.push_force_rendering import (
     configuration as push_force_configuration, send as send_push_force,
 )
+from Interaction.direct_pwm_replay import configuration as pwm_replay_configuration, send as send_pwm_replay
 
 # Historical name: delay before the selected contact/coast command policy.
 # Keep the fixed position hold during this interval; 0.0 switches immediately.
@@ -63,6 +64,8 @@ def validate_level_coast(config, *, sensor_available):
     options.update(resolve_command_modes(options))
     if 'push_force_rendering' in options:
         options['push_force_rendering'] = push_force_configuration(options)
+    if options.get('direct_pwm_replay') is not None:
+        options['direct_pwm_replay'] = pwm_replay_configuration(config, options.get('push_force_rendering'))
     from Interaction.estimator_hover_live import requested
     requested({'Interaction': {'config': config}})
     if 'ram_trace' in options:
@@ -406,6 +409,12 @@ def run_level_coast(owner, config):
     push_force = options.get('push_force_rendering')
     if push_force is not None and getattr(owner.cf, '_push_force_rendering', None) != push_force:
         raise RuntimeError('FC push rendering was not configured before takeoff')
+    pwm_replay = None
+    if options.get('direct_pwm_replay') is not None:
+        pwm_replay = getattr(owner.cf, '_direct_pwm_replay', None)
+        if pwm_replay is None or pwm_replay.settings != options['direct_pwm_replay']:
+            raise RuntimeError('FC direct PWM replay was not configured before takeoff')
+        pwm_replay.reset()
     scurve_mode = options['coast_command_mode'] == 'scurve'
     scurve_coast = scurve_mode and options['coasting_enabled']
     switch_estimators = scurve_mode and options['estimator_switch_at'] != 'never'
@@ -584,6 +593,12 @@ def run_level_coast(owner, config):
                 owner._log_event('Level Coast Estimator Changed', details)
         elif command_mode == 'firmware_push_render':
             send_push_force(owner.cf, cycle.interaction_direction_xy, nominal[2])
+        elif command_mode == 'firmware_direct_pwm':
+            replay_command = pwm_replay.command(time.monotonic())
+            if replay_command is None:
+                owner.lo_commander.send_zdistance_setpoint(0., 0., 0., nominal[2])
+            else:
+                send_pwm_replay(owner.cf, cycle.interaction_direction_xy, nominal[2], *replay_command)
         elif command_mode == 'level_zdistance':
             owner.lo_commander.send_zdistance_setpoint(0., 0., 0., float(nominal[2]))
         elif yaw is not None:
@@ -1028,7 +1043,7 @@ def run_level_coast(owner, config):
                             if cycle.level else 'position_hold')
             if (push_force is not None and cycle.phase == 'contact' and cycle.level
                     and cycle.interaction_direction_xy is not None):
-                command_mode = 'firmware_push_render'
+                command_mode = 'firmware_direct_pwm' if pwm_replay is not None else 'firmware_push_render'
             position_status = {}
             if position_follower is not None:
                 # A release can reach hold in the same sample: capture according
@@ -1111,6 +1126,18 @@ def run_level_coast(owner, config):
                 owner._set_contact_pid_attitude_authority(command_mode == 'level_zdistance')
             owner._translation_high_level_active = (
                 firmware_position_capture or command_mode == 'firmware_scurve')
+            if pwm_replay is not None:
+                if command_mode == 'firmware_direct_pwm':
+                    if previous_command_mode != command_mode:
+                        pwm_replay.reset()
+                    direction_xy = cycle.interaction_direction_xy
+                    pwm_replay.update(now=sample_now, sample_time=imu_inputs.get('imu_timestamp'),
+                                      age_s=imu_reader.diagnostics.get('imu_age_s', math.inf),
+                                      force_n=float(output.estimate.external_force[:2] @ direction_xy),
+                                      direction=direction_xy, yaw=float(state['attitude_rpy'][2]),
+                                      valid=pipeline.last_impulse_ready and not output.estimate.measurement_rejected)
+                elif previous_command_mode == 'firmware_direct_pwm':
+                    pwm_replay.reset()
             if (previous_command_mode == 'level_zdistance' and command_mode != 'level_zdistance'
                     and position_follower is None and not scurve_coast):
                 # Mixed/position runs already have zero XY I gains for the whole
@@ -1146,6 +1173,7 @@ def run_level_coast(owner, config):
                 })
                 labels = {'position_hold': 'hold', 'position_follow': 'pos',
                           'level_zdistance': 'ori', 'firmware_push_render': 'force render',
+                          'firmware_direct_pwm': 'direct PWM replay',
                           'firmware_scurve': 's-curve', 'position_capture': 'capture'}
                 print(f'[interaction] cmd: {labels[previous_command_mode]} -> {labels[command_mode]}', flush=True)
             if released:
@@ -1175,8 +1203,10 @@ def run_level_coast(owner, config):
                 'scurve_endpoint_received': curve is not None and curve.hold_notice is not None,
                 'estimator_switch_at': options['estimator_switch_at'] if scurve_mode else None,
                 'coasting_enabled': options['coasting_enabled'],
-                'yaw_target_deg': None if command_mode == 'level_zdistance' else yaw,
-                'yaw_rate_target_deg_s': 0. if command_mode in ('level_zdistance', 'firmware_push_render') else None,
+                'yaw_target_deg': None if command_mode in ('level_zdistance', 'firmware_direct_pwm') else yaw,
+                'yaw_rate_target_deg_s': 0. if command_mode in (
+                    'level_zdistance', 'firmware_push_render', 'firmware_direct_pwm') else None,
+                **(pwm_replay.diagnostics() if pwm_replay is not None else {}),
                 **position_status,
                 **initial_motion_status,
                 'yaw_rate_damping': options['yaw_rate_damping'],
@@ -1193,6 +1223,8 @@ def run_level_coast(owner, config):
         })
         print('[interaction] done', flush=True)
     finally:
+        if pwm_replay is not None:
+            pwm_replay.reset()
         try:
             if curve is not None:
                 curve.cancel()
