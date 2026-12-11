@@ -79,6 +79,9 @@ def validate_level_coast(config, *, sensor_available):
     if options.get('roll_diagnostics') and options['coast_command_mode'] != 'scurve':
         raise ValueError('roll_diagnostics requires scurve coasting')
     options['position_control'] = validate_position_follow(options.get('position_control', {}))
+    if 'max_push_acceleration_m_s2' in options:
+        options['max_push_acceleration_m_s2'] = _number(
+            options['max_push_acceleration_m_s2'], 'level_coast.max_push_acceleration_m_s2', positive=True)
     options['position_handoff'] = validate_position_handoff(options.get('position_handoff', {}))
     options['smooth_hover_transition'] = smooth_hover_transition_enabled(options)
     options['initial_motion'] = validate_initial_motion(options.get('initial_motion', {}))
@@ -417,6 +420,7 @@ def run_level_coast(owner, config):
     if mass_emulation and impulse_options is None:
         raise ValueError('push_mass_emulation requires an impulse stop mission')
     inertial_motion = mass_emulation and options['command_mode'] == 'position'
+    push_limit = options.get('max_push_acceleration_m_s2') if inertial_motion else None
     settle_before_estimator_restore = (
         switch_estimators and handoff_enabled and options['command_mode'] == 'position'
         and impulse_options is None
@@ -446,7 +450,8 @@ def run_level_coast(owner, config):
     if handoff_enabled or 'position' in (options['command_mode'], options['coast_command_mode']):
         if not getattr(position_pid, 'prepared', False):
             raise RuntimeError('position-follow PID was not prepared before takeoff')
-        position_follower = PositionVelocityFollower(position_pid.parameters, options['position_control'])
+        position_follower = PositionVelocityFollower(
+            position_pid.parameters, options['position_control'], push_acceleration_limit=push_limit)
     handoff = (PositionHandoff(
         position_pid.parameters, options['position_control'], options['position_handoff'],
         scurve_brake_release=scurve_coast and settle_before_estimator_restore,
@@ -1038,15 +1043,21 @@ def run_level_coast(owner, config):
                     if stop_velocity is None:
                         raise StaleLocalizationError('Position following requires checked Vicon velocity')
                     reference = None
+                    assist = None
                     if inertial_motion and cycle.phase == 'contact':
-                        reference = impulse_stop.motion_reference(imu_inputs.get('imu_timestamp'))
+                        imu_time = imu_inputs.get('imu_timestamp')
+                        reference = impulse_stop.motion_reference(imu_time)
                         if reference is not None:
-                            owner.check_interaction_boundary((*reference[0], float(nominal[2])))
+                            owner.check_interaction_boundary((*reference[0], nominal[2]))
+                            if push_limit is not None:
+                                assist = impulse_stop.motion_assist_acceleration(
+                                    imu_time, config['wrench_interaction']['mass'])
                     position_command, position_status = position_follower.target(
                         state['position'], state['velocity'], state['attitude_rpy'][2],
                         state['time'], cycle.phase if cycle.level else 'coast', nominal[2],
                         capture=capture_position, motion_velocity=stop_velocity,
-                        motion_position=motion_position, motion_reference=reference)
+                        motion_position=motion_position, motion_reference=reference,
+                        push_assist_acceleration=assist)
                     position_status['position_motion_velocity_source'] = 'vicon_position_kf'
                     position_status['position_pid_velocity_source'] = 'crazyflie_state_estimate'
                     if inertial_motion and cycle.phase == 'contact':

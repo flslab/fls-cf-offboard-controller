@@ -129,6 +129,15 @@ class ImpulseStop:
             tuple(d * self.motion_speed for d in self.motion_direction),
         )
 
+    def motion_assist_acceleration(self, time_s, airframe_mass):
+        """Compute additional world XY acceleration from the accepted force sample."""
+        if (self.motion_direction is None or self.last is None or self.incomplete
+                or self.last[0] != time_s):
+            return None
+        along_force = sum(f * d for f, d in zip(self.last[1], self.motion_direction))
+        assist = along_force * (1. / self.options['mass_kg'] - 1. / airframe_mass)
+        return tuple(d * assist for d in self.motion_direction)
+
     def sample(self, time_s, force):
         force_xy = tuple(map(float, force[:2]))
         if time_s is None or not math.isfinite(time_s) or not all(map(math.isfinite, force_xy)):

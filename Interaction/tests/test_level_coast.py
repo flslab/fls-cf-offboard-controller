@@ -1093,6 +1093,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                 control, _, phases, _ = self.run_scenario(
                     'model', duration=.45, coast_command_mode='scurve', handoff_options={},
                     estimator_switch_at='never', scurve_completion_s=1., push_mass_kg=mass,
+                    push_assist_limit=2.,
                     pressed_fn=lambda t: .08 <= t < .20,
                     speed_fn=lambda t: .08 if .08 <= t < .24 else 0.)
                 contact = next(p for p in phases if p['phase'] == 'contact')
@@ -1107,10 +1108,14 @@ class LevelCoastLoopTests(unittest.TestCase):
                                  if 'position_inertial_reference_xy_m' in row]
                     self.assertGreater(reference[-1]['position_inertial_reference_xy_m'][0],
                                        reference[0]['position_inertial_reference_xy_m'][0])
+                    self.assertTrue(any(row['position_push_assist_acceleration_xy_m_s2'][0] > 0.
+                                        for row in reference))
                     self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], .08 + integrated_speed)
                     control.cf.send_packet.assert_not_called()
                 else:
                     self.assertEqual(contact['command_mode'], 'firmware_push_render')
+                    self.assertFalse(any('position_push_assist_acceleration_xy_m_s2' in row
+                                         for row in control.log_manager.groups['wrench_observer']))
                     self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], integrated_speed)
                     control.cf.send_packet.assert_called()
 
@@ -1127,7 +1132,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
                      initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None,
-                     push_mass_kg=None):
+                     push_mass_kg=None, push_assist_limit=None):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1152,6 +1157,8 @@ class LevelCoastLoopTests(unittest.TestCase):
             config['level_coast']['coast_command_mode'] = coast_command_mode
         if position_options is not None:
             config['level_coast']['position_control'] = position_options
+        if push_assist_limit is not None:
+            config['level_coast']['max_push_acceleration_m_s2'] = push_assist_limit
         bounds = dict(x_min=-1, x_max=1, y_min=-1, y_max=1, z_min=.3, z_max=2)
         if coast_command_mode == 'scurve':
             config['wrench_interaction_profile'] = 'level_coast'
