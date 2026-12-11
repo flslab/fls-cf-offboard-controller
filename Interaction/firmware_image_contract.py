@@ -82,8 +82,7 @@ def mission_parameters(mission):
     analytic = profile_parameters(brake['analytic_profile'])
     required = set(analytic) | {
         'kalmanPRel.enable', 'kalmanPRel.scEnable', 'hlCommander.pRelAuto',
-        'hlCommander.pRelMode', 'hlCommander.pRelTau', 'hlCommander.pRelJoint',
-        'hlCommander.pRelHost', 'hlCommander.pRelScD', 'hlCommander.pRelScT',
+        'hlCommander.pRelMode', 'hlCommander.pRelTau', 'hlCommander.pRelScD', 'hlCommander.pRelScT',
         'hlCommander.pRelScB', 'stabilizer.estimator'}
     if analytic.get('hlCommander.pRelHold') == 3:
         required.add('hlCommander.pRelEnd')

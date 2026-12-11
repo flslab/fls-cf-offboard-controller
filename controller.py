@@ -523,10 +523,12 @@ class Controller:
                 'hlCommander.pRelScD': self.firmware_auto_brake_stop_distance_m,
                 'hlCommander.pRelScT': self.firmware_auto_brake_stop_max_time_s,
                 'hlCommander.pRelScB': self.firmware_auto_brake_stop_min_peak,
-                'hlCommander.pRelJoint': 0,
-                'hlCommander.pRelHost': 0,
                 'kalmanPRel.scEnable': 1,
             }
+            toc = getattr(getattr(self.cf.param, 'toc', None), 'toc', {})
+            for name in ('pRelJoint', 'pRelHost'):
+                if name in toc.get('hlCommander', {}):
+                    expected_mode['hlCommander.' + name] = 0
             if (getattr(self, 'firmware_brake_command_mode', 'attitude') == 'velocity'
                     or getattr(self, '_firmware_analytic_expected', {})):
                 expected_mode.update({'hlCommander.pRelVelCmd': 1, 'hlCommander.pRelAdapt': 0})
@@ -623,8 +625,7 @@ class Controller:
         if host_mode:
             required['hlCommander'] += ('pRelJoint', 'pRelHost')
         if scurve_mode:
-            required['hlCommander'] += ('pRelJoint', 'pRelHost',
-                                        'pRelScD', 'pRelScT', 'pRelScB')
+            required['hlCommander'] += ('pRelScD', 'pRelScT', 'pRelScB')
             required['kalmanPRel'] += ('scEnable',)
         if velocity_mode:
             required['hlCommander'] += ('pRelVelCmd', 'pRelAdapt')
@@ -831,8 +832,7 @@ class Controller:
                                     str(self.firmware_auto_brake_stop_min_peak))
         if 'scEnable' in toc.get('kalmanPRel', {}):
             self.cf.param.set_value('kalmanPRel.scEnable', '1' if scurve_mode else '0')
-        # Clear stale experimental switches when selecting either legacy mode.
-        # Old firmware without these optional parameters remains supported.
+        # Clear any compiled-in host-planner switches in firmware-managed modes.
         for name in ('pRelJoint', 'pRelHost'):
             if name in toc.get('hlCommander', {}):
                 self.cf.param.set_value('hlCommander.' + name,
