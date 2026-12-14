@@ -1,3 +1,17 @@
+## Takeoff speed limits
+
+In `controller.py`, Vicon-localized takeoff to targets above 1 m first climbs
+to 1 m at a fixed 0.5 m/s, then continues to the target using the mission's
+`takeoff_speed` capped by `MAX_VICON_TAKEOFF_SPEED` (0.25 m/s). Targets at or
+below 1 m use the 0.25 m/s cap for the entire takeoff. Repeated Recap takeoffs
+also use the two stages for targets above 1 m. With tracker localization, the mission speed applies up to
+the HyperGrid acquisition height; the remaining climb uses the mission speed
+capped by `MAX_TRACKER_TAKEOFF_SPEED` (0.25 m/s). These controller constants
+cannot be overridden by mission YAML.
+
+Vicon landing allows four seconds of settling after the planned descent before
+stopping the motors, including Recap landings and the low-level fallback.
+
 ## Orchestrated rod servo calibration
 
 The LightBender orchestrator can enable `servo_calibration` in its runtime
