@@ -5,7 +5,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from Interaction.command_wrapper import CommandWrapper
 from Interaction.commander_handoff import HandoffError
@@ -171,15 +171,85 @@ class LoggingCleanupTests(unittest.TestCase):
                 if age < .1:
                     self.assertEqual(handoff.call_args_list[0].args[3:6], (-.5, -.8, 1.1))
 
-    def test_emergency_prepare_never_touches_peripherals_or_flight_control(self):
+    def test_emergency_prepare_shows_red_without_changing_flight_control(self):
         namespace = methods({'_prepare_for_emergency_landing'})
         controller = SimpleNamespace(
-            _set_safe_servo_angles=Mock(), led=Mock(), ll_commander=Mock())
+            _set_safe_servo_angles=Mock(), led=Mock(), ll_commander=Mock(),
+            smooth_controller=None)
         namespace['_prepare_for_emergency_landing'](controller)
         controller._set_safe_servo_angles.assert_not_called()
-        controller.led.show_single_color.assert_not_called()
+        controller.led.show_single_color.assert_called_once_with(color=(255, 0, 0))
         controller.ll_commander.send_notify_setpoint_stop.assert_not_called()
         self.assertTrue(controller._emergency_landing_requested)
+
+    def test_emergency_unregisters_led_updates_before_showing_red(self):
+        prepare = methods({'_prepare_for_emergency_landing'})['_prepare_for_emergency_landing']
+        for expression_callback in (None, Mock()):
+            with self.subTest(expression=expression_callback is not None):
+                calls = Mock()
+                controller = SimpleNamespace(
+                    led=calls.led, smooth_controller=calls.smooth,
+                    _led_update_callback=expression_callback,
+                )
+                prepare(controller)
+                expected = [call.smooth.remove_group("pointers")]
+                if expression_callback is not None:
+                    expected.append(call.smooth.remove_update_callback(expression_callback))
+                expected.append(call.led.show_single_color(color=(255, 0, 0)))
+                self.assertEqual(calls.mock_calls, expected)
+                self.assertIsNone(controller._led_update_callback)
+                self.assertTrue(controller._emergency_landing_requested)
+
+    def test_emergency_prepare_without_led_still_requests_landing(self):
+        prepare = methods({'_prepare_for_emergency_landing'})['_prepare_for_emergency_landing']
+        controller = SimpleNamespace(led=None)
+        prepare(controller)
+        self.assertTrue(controller._emergency_landing_requested)
+
+    def test_emergency_led_failure_still_requests_landing(self):
+        log = Mock()
+        prepare = methods({'_prepare_for_emergency_landing'}, logger=log)['_prepare_for_emergency_landing']
+        controller = SimpleNamespace(led=Mock(), smooth_controller=None)
+        controller.led.show_single_color.side_effect = OSError('SPI failed')
+        prepare(controller)
+        self.assertTrue(controller._emergency_landing_requested)
+        log.exception.assert_called_once()
+
+    def test_battery_and_emergency_stop_paths_show_red_before_raising(self):
+        class BatteryAbort(Exception):
+            pass
+
+        class EmergencyAbort(Exception):
+            pass
+
+        namespace = methods(
+            {'_prepare_for_emergency_landing', '_safe_sleep_standalone',
+             '_safe_sleep_orchestrated'},
+            logger=Mock(), time=SimpleNamespace(time=lambda: 10.),
+            LowBatteryException=BatteryAbort, EmergencyStopException=EmergencyAbort,
+            zmq=SimpleNamespace(NOBLOCK=1, Again=BlockingIOError),
+        )
+        for mode in ('standalone_battery', 'orchestrated_battery', 'emergency_stop'):
+            with self.subTest(mode=mode):
+                controller = SimpleNamespace(
+                    led=Mock(), smooth_controller=None, battery_critical=Event(), voltage=6.7,
+                    log_manager=Mock(), poller=Mock(), sub_socket=Mock(),
+                )
+                controller._prepare_for_emergency_landing = lambda: namespace[
+                    '_prepare_for_emergency_landing'](controller)
+                if mode == 'emergency_stop':
+                    controller.poller.poll.return_value = [(controller.sub_socket, 1)]
+                    controller.sub_socket.recv_json.return_value = {'cmd': 'EMERGENCY'}
+                    expected = EmergencyAbort
+                else:
+                    controller.battery_critical.set()
+                    expected = BatteryAbort
+                sleep = namespace['_safe_sleep_standalone' if mode == 'standalone_battery'
+                                  else '_safe_sleep_orchestrated']
+                with self.assertRaises(expected):
+                    sleep(controller, 0)
+                controller.led.show_single_color.assert_called_once_with(color=(255, 0, 0))
+                self.assertTrue(controller._emergency_landing_requested)
 
     def test_sticky_logger_failure_does_not_block_existing_landing(self):
         def handoff(low, high, name, *args, **kwargs):
