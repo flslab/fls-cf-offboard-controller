@@ -185,6 +185,29 @@ solutions that pass the configured reprojection, feature-count, image-span,
 innovation, and temporal gates. The packet carries `FC EKF yaw - PnP yaw` in
 radians and never forwards PnP roll or pitch.
 
+### `interaction: pusher` fixed waypoint
+
+In an SFL mission run with the usual orchestrator `--interaction` command,
+set `drones.lb11.interaction: pusher` and add `drones.lb11.pusher_waypoint`
+with the three Vicon world coordinates in metres for the Enter-triggered leg.
+`drones.lb11.target` is the initial hover position. Keep
+`drones.lb12.interaction: single` and confirm both pointcloud assignments
+in the dispatcher.
+
+After takeoff, lb11 waits for lb12 to reach its target and then moves to its
+own initial target. The orchestrator terminal prompts you at that point.
+Press Enter to fly to `pusher_waypoint` and hover. Type `r` and press Enter
+to return to `target` for another trial. Ctrl+C
+uses the existing swarm emergency landing. The `go_to` reference peaks at
+up to 0.5 m/s and ends at zero speed.
+
+Lb11's flight legs must pass at least 1.20 m horizontally from lb12's target.
+Lb11's takeoff point must have the same clearance from lb12's initial
+approach. The distance includes the 0.80 m clearance, the 0.20 m park radius,
+and the tracking reserve. Lb12's live pointcloud position is used to monitor
+separation. Loss of fresh tracking or a corridor violation requests that lb11
+land in place. The flight log records each commanded waypoint and measured arrival.
+
 ### Model-contact calibration and parallel diagnostics
 
 For a separate **motors-off estimator IMU calibration** (six known fixture
@@ -663,6 +686,26 @@ limit on corrective acceleration. Existing compensation, actuator bounds,
 and forward-only handoff protection are unchanged; an overshoot/reversal can
 still cause the hold target to use the current point rather than fly backward
 to the reference endpoint. No online replanning is enabled.
+
+### Release-time Jerking duration
+
+Set `realtime_jerking: true` under `wrench_interaction.firmware_auto_brake`
+for the `level_coast` free-stop `velocity_scurve`. The Pi uses the latest
+horizontal velocity to compute `Tj_min = 1.75 * v0 / a`, then requests
+`Tj = max(0.15 s, 1.20 * Tj_min)` in the release event. The 0.15 s floor is
+the existing FC execution limit. The FC checks the requested duration against
+3.0 s and `stop_max_time_s`, then builds the reference from its release state.
+The Pi's release log records its speed, minimum time and requested duration.
+Preflight checks `hlCommander.pRelRTJVer = 1` on the paired firmware.
+
+To include airframe limits, replace `true` with a mapping containing `mass_kg`,
+`max_total_thrust_n`, `tilt_limit_deg`, `roll_inertia_kg_m2`,
+`pitch_inertia_kg_m2`, and `tilt_torque_nm`. Use a measured stable tilt limit
+within the command limit and a conservative available tilt torque at the
+required thrust. The planner uses the thrust and tilt limits to reduce the
+forward deceleration cap and the inertia and torque limits to bound the
+forward reference's tilt acceleration. The 20% time reserve applies after
+these constraints. Verify physical tracking with the selected airframe and PID.
 
 ### Per-interaction friction for onboard braking
 

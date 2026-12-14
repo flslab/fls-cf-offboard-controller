@@ -139,8 +139,12 @@ class PositionVelocityFollower:
     These are setpoint bounds, not a guarantee about physical acceleration.
     """
 
-    def __init__(self, parameters, options):
+    def __init__(self, parameters, options, *, push_acceleration_limit=None):
         self.options = validate_position_follow(options)
+        if (push_acceleration_limit is not None
+                and (not math.isfinite(push_acceleration_limit) or push_acceleration_limit <= 0.)):
+            raise ValueError('push acceleration limit must be finite and positive')
+        self.push_acceleration_limit = push_acceleration_limit
         self.kp = np.array([parameters[k] for k in POSITION_KP], dtype=float)
         self.kv = np.array([parameters[k] for k in VELOCITY_KP], dtype=float)
         self.velocity_limit = np.array([parameters[k] for k in VELOCITY_LIMIT], dtype=float)
@@ -158,11 +162,15 @@ class PositionVelocityFollower:
         self.last_time = None
 
     def target(self, position, velocity, yaw_rad, timestamp, phase, height, *, capture=False,
-               motion_velocity=None):
+               motion_velocity=None, motion_position=None, motion_reference=None,
+               push_assist_acceleration=None):
         """Invert FC PID using onboard velocity and a separate motion reference.
 
         Omitting motion_velocity preserves the single-estimate API for callers
         outside level_coast. The flight loop always supplies checked Vicon KF.
+        A contact motion_reference gives desired world XY position and velocity.
+        Its position error is relative to measured motion_position.
+        push_assist_acceleration gives additional world XY acceleration in m/s^2.
         """
         p, v = np.asarray(position, dtype=float), np.asarray(velocity, dtype=float)
         motion = v if motion_velocity is None else np.asarray(motion_velocity, dtype=float)
@@ -188,9 +196,42 @@ class PositionVelocityFollower:
             fraction = min(1., (timestamp - self.coast_started) / self.options['coast_transition_s'])
             blend = fraction * fraction * (3. - 2. * fraction)
             retention += blend * (self.options['coast_velocity_retention'] - retention)
-        delta_v = (retention - 1.) * body_motion_velocity
+        reference = None
+        if motion_reference is not None:
+            reference = np.asarray(motion_reference, dtype=float)
+            motion_position = np.asarray(motion_position, dtype=float)
+            if (phase != 'contact' or capture or reference.shape != (2, 2)
+                    or motion_position.shape != (3,) or not np.all(np.isfinite(reference))
+                    or not np.all(np.isfinite(motion_position))):
+                raise ValueError('an inertial position reference requires finite contact motion')
+            position_error = world_to_body @ (reference[0] - motion_position[:2])
+            reference_velocity = world_to_body @ reference[1] + self.kp * position_error
+            delta_v = reference_velocity - body_motion_velocity
+        else:
+            delta_v = (retention - 1.) * body_motion_velocity
+        acceleration_limit = self.options['max_brake_acceleration_m_s2']
+        assist_status = {}
+        if push_assist_acceleration is not None:
+            push_limit = self.push_acceleration_limit
+            assist = np.asarray(push_assist_acceleration, dtype=float)
+            if (reference is None or push_limit is None or assist.shape != (2,)
+                    or not np.all(np.isfinite(assist))):
+                raise ValueError('push assist requires a finite acceleration, contact reference and push limit')
+            feedback = 9.81 * np.radians(self.kv * delta_v)
+            requested = feedback + world_to_body @ assist
+            norm = float(np.linalg.norm(requested))
+            # Convert the combined acceleration to the attitude expected from
+            # the firmware velocity P loop, then apply the push-only limit.
+            tilt_per_acceleration = math.degrees(math.atan2(norm, 9.81)) / norm if norm else 0.
+            delta_v = tilt_per_acceleration * requested / self.kv
+            acceleration_limit = push_limit
+            assist_status = {
+                'position_push_assist_acceleration_xy_m_s2': assist.tolist(),
+                'position_push_requested_acceleration_xy_m_s2': (world_to_body.T @ requested).tolist(),
+                'position_push_acceleration_limited': norm > push_limit,
+            }
         nominal_tilt = -self.kv * delta_v
-        tilt_limit = math.degrees(math.atan(self.options['max_brake_acceleration_m_s2'] / 9.81))
+        tilt_limit = math.degrees(math.atan(acceleration_limit / 9.81))
         magnitude = float(np.linalg.norm(nominal_tilt))
         if magnitude > tilt_limit:
             delta_v *= tilt_limit / magnitude
@@ -226,7 +267,12 @@ class PositionVelocityFollower:
             'position_velocity_correction_m_s': (world_to_body.T @ delta_v).tolist(),
             'position_capture_stop_projection_m': (
                 (world_to_body.T @ stop_projection).tolist() if stop_projection is not None else None),
-            'position_velocity_retention_requested': retention,
+            'position_velocity_retention_requested': retention if reference is None else None,
             'position_nominal_pitch_roll_deg': (-self.kv * delta_v).tolist(),
             'position_capture_projected': bool(capture),
+            **assist_status,
+            **({} if reference is None else {
+                'position_inertial_reference_xy_m': reference[0].tolist(),
+                'position_inertial_reference_velocity_xy_m_s': reference[1].tolist(),
+            }),
         }

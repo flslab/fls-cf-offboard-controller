@@ -321,6 +321,31 @@ class SCurvePreflightTests(unittest.TestCase):
             ctrl.verify_firmware_auto_brake_ready()
         self.assertEqual(set(p.requested),set(p.replies)-{'hlCommander.pRelSVer'});self.assertFalse(p.callbacks)
 
+    def test_scurve_host_planner_switches_are_optional(self):
+        for missing in (('pRelJoint', 'pRelHost'), ('pRelHost',), ('pRelJoint',)):
+            with self.subTest(missing=missing):
+                ctrl, params = self.controller(), self.params()
+                ctrl.cf = SimpleNamespace(param=params)
+                for name in missing:
+                    del params.toc.toc['hlCommander'][name]
+                    del params.replies[f'hlCommander.{name}']
+                ctrl.log_manager = SimpleNamespace(get_latest_group_log_data=lambda _: {
+                    'hlCommander.pRelReady': 1, 'hlCommander.pRelAutoSt': 0,
+                    'hlCommander.pRelEvtVer': 1, 'hlCommander.pRelMode': 2, 'hlCommander.pRelTau': .14})
+                ctrl._firmware_vicon_last_send_s = 1.
+                ctrl._firmware_vicon_mirror_error = None
+
+                ctrl._setup_firmware_auto_brake_params()
+                with patch('controller.time.monotonic', return_value=1.):
+                    ctrl.verify_firmware_auto_brake_ready()
+
+                writes = [call.args for call in params.set_value.call_args_list]
+                for name in ('pRelJoint', 'pRelHost'):
+                    key = f'hlCommander.{name}'
+                    self.assertEqual((key, '0') in writes, name not in missing)
+                    self.assertEqual(key in params.requested, name not in missing)
+                self.assertIn(('hlCommander.pRelAuto', '1'), writes)
+
     def test_distance_mode_writes_and_confirms_the_selected_target(self):
         ctrl=baseline.FirmwareAutoBrakePreflightTests().controller({
             'enabled':True,'mode':'scurve','response_time_s':.14,'stop_distance_m':1.2})

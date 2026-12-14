@@ -3382,6 +3382,10 @@ class StaleLocalizationError(Exception):
     pass
 
 
+class ViconMotionUnavailable(StaleLocalizationError):
+    """No Vicon position/velocity sample matches the current state epoch."""
+
+
 class BrakingSafetyAbortError(RuntimeError):
     """Abort an active brake before any uncertified command is dispatched."""
 
@@ -16265,6 +16269,10 @@ class InteractionsControl:
                         )
                         if braking_test_mode else deepcopy(wrench_config)
                     )
+                    # XYZ calibration uses the momentum path. Raw IMU capture for
+                    # offline analysis is configured separately by the controller.
+                    if wrench_config.get('force_estimator') == 'specific_force':
+                        wrench_config['force_estimator'] = 'momentum'
                     wrench_config['shadow_mode'] = True
                     wrench_config['startup_bias_calibration_enabled'] = True
                     wrench_config.setdefault('calibration_excitation', {})[
@@ -17409,7 +17417,7 @@ class InteractionsControl:
         """Read Vicon KF near the state epoch; None disables the age limit."""
         frames = self.log_manager.groups.get(self.pos_group_name, [])
         if len(frames) < 10:
-            raise StaleLocalizationError(
+            raise ViconMotionUnavailable(
                 'Vicon velocity filter has fewer than ten frames'
             )
         state_time = float(state['time'])
@@ -17421,28 +17429,31 @@ class InteractionsControl:
             and float(frame['time']) <= state_time + 0.02
         ]
         if not candidates:
-            raise StaleLocalizationError(
+            raise ViconMotionUnavailable(
                 'No timestamped Vicon velocity near onboard state'
             )
         frame = min(
             candidates, key=lambda item: abs(float(item['time'])-state_time)
         )
         skew_s = float(frame['time'])-state_time
+        if max_time_skew_s is not None and abs(skew_s) > max_time_skew_s:
+            raise ViconMotionUnavailable(
+                f'Vicon velocity is stale (state skew {skew_s*1000:.1f} ms, '
+                f'limit {max_time_skew_s*1000:.1f} ms)')
         velocity = np.asarray(frame['vel'], dtype=float)
         position = np.asarray(frame['tvec'], dtype=float)
         if (
-            (max_time_skew_s is not None and abs(skew_s) > max_time_skew_s)
-            or velocity.shape != (3,)
+            velocity.shape != (3,)
             or position.shape != (3,)
             or not np.all(np.isfinite(velocity))
             or not np.all(np.isfinite(position))
-            or np.linalg.norm(position-np.asarray(state['position'])) > 0.10
         ):
+            raise StaleLocalizationError('Vicon position or velocity is invalid')
+        position_error = np.linalg.norm(position-np.asarray(state['position']))
+        if position_error > 0.10:
             raise StaleLocalizationError(
-                ('Vicon velocity is invalid or disagrees with position'
-                 if max_time_skew_s is None else
-                 'Vicon velocity is stale, invalid, or disagrees with position')
-            )
+                f'Vicon velocity reference disagrees with position '
+                f'(separation {position_error*1000:.1f} mm, limit 100 mm)')
         return position.copy(), velocity.copy(), float(frame['time']), skew_s
 
     def _get_synchronized_onboard_wrench_state(self):

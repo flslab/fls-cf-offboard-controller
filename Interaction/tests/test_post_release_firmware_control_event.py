@@ -151,6 +151,18 @@ class FirmwareBrakeMonitorTimelineTests(unittest.TestCase):
 
 
 class PostReleaseFirmwareControlEventTests(unittest.TestCase):
+    def test_jerking_release_encodes_duration_and_requires_the_full_echo(self):
+        args = dict(session_id=99, sequence=7, arduino_sample_ms=42,
+                    pi_receive_monotonic_ns=1_000_000, send_monotonic_ns=2_000_000)
+        payload, elapsed = encode_pi_release_command(**args, jerking_duration_s=.5)
+        self.assertEqual(struct.unpack('<BBHIIIf', payload), (15, 4, 7, 99, 42, elapsed, .5))
+        for echoed in (payload, payload[:1] + b'\x02' + payload[2:]):
+            ack = type('Ack', (), {'port': 8, 'channel': 0, 'data': echoed + b'\x00'})()
+            result = parse_pi_release_ack(ack, request_payload_hex=payload.hex(), ack_receive_monotonic_ns=2_000_000)
+            self.assertEqual(result is not None, echoed == payload)
+        with self.assertRaisesRegex(ValueError, 'conflicting request'):
+            encode_pi_release_command(**args, jerking_duration_s=.5, distance_request=(.3, .5, 0.))
+
     def test_brake_status_log_has_bounded_warning_grace(self):
         self.assertEqual(firmware_brake_log_health(
             99.70, now_s=100.0, monitor_elapsed_s=1.0)[0], 'fresh')

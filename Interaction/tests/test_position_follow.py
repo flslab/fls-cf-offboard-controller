@@ -121,6 +121,43 @@ class PositionFollowerTests(unittest.TestCase):
                 PositionVelocityFollower(parameters(), {}).target(
                     [0., 0., 1.], [0., 0., 0.], 0., 1., 'contact', 1., motion_velocity=motion)
 
+    def test_inertial_contact_reference_uses_vicon_position_and_velocity(self):
+        follower = PositionVelocityFollower(parameters(), {})
+        target, log = follower.target(
+            [.2, 0., 1.], [.1, 0., 0.], 0., 1., 'contact', 1.,
+            motion_position=[.21, 0., 1.], motion_velocity=[.05, 0., 0.],
+            motion_reference=((.22, 0.), (.08, 0.)))
+        desired_velocity = .08 + follower.kp[0] * .01
+        fc_velocity_error = follower.kp[0] * (target[0] - .2) - .1
+        self.assertAlmostEqual(fc_velocity_error, desired_velocity - .05)
+        self.assertEqual(log['position_inertial_reference_xy_m'], [.22, 0.])
+        self.assertIsNone(log['position_velocity_retention_requested'])
+
+    def test_push_assist_combines_with_vicon_feedback_in_the_firmware_command(self):
+        direction = np.array([.6, .8])
+        yaw = .7
+        rotation = np.array([[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]])
+        position = np.array([.2, -.1, 1.])
+        velocity = np.r_[.05 * direction, 0.]
+        reference = (position[:2], .07 * direction)
+
+        for assist in (1.82, 3.):
+            with self.subTest(assist=assist):
+                follower = PositionVelocityFollower(parameters(), {}, push_acceleration_limit=2.)
+                target, status = follower.target(
+                    position, velocity, yaw, 1., 'contact', 1., motion_velocity=velocity,
+                    motion_position=position, motion_reference=reference,
+                    push_assist_acceleration=assist * direction)
+                requested = assist + 9.81 * math.radians(30. * .02)
+                expected_tilt = math.degrees(math.atan(min(requested, 2.) / 9.81))
+                actual_velocity_error = follower.kp * (rotation @ (target[:2] - position[:2])) - (
+                    rotation @ velocity[:2])
+                np.testing.assert_allclose(follower.kv * actual_velocity_error,
+                                           expected_tilt * (rotation @ direction))
+                np.testing.assert_allclose(status['position_push_requested_acceleration_xy_m_s2'],
+                                           requested * direction)
+                self.assertEqual(status['position_push_acceleration_limited'], requested > 2.)
+
     def test_large_vicon_motion_clips_braking_correction_not_ekf_compensation(self):
         f = PositionVelocityFollower(parameters(), {'contact_velocity_retention': .5})
         onboard, motion = [.01, .02, 0.], [.9, -.7, 0.]

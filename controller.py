@@ -351,7 +351,20 @@ class Controller:
                     self.led.clear()
                 if getattr(self, '_imu_validation_capture', None) is not None:
                     self._imu_validation_capture.arm_requested()
-                self.arm()
+                waypoint = getattr(self, '_guarded_waypoint', None)
+                if waypoint is not None:
+                    safe_sleep = self._safe_sleep
+                    waypoint.prepare(self.init_coord, self.args.takeoff_altitude,
+                                     safe_sleep, self.args.mocap_ready_timeout)
+                    self._safe_sleep = lambda seconds: waypoint.monitored_sleep(safe_sleep, seconds)
+                try:
+                    self.arm()
+                    if waypoint is not None:
+                        self._safe_sleep(0)
+                except BaseException:
+                    if waypoint is not None:
+                        self.cf.platform.send_arming_request(False)
+                    raise
                 self.takeoff()
             self.run_mission()
         except BaseException as error:
@@ -382,6 +395,8 @@ class Controller:
         self.firmware_auto_brake_enabled = enabled
         from Interaction.terminal_shadow import requested as terminal_shadow_requested
         terminal_shadow_requested(self.mission)
+        from Interaction.impulse_stop import configuration as impulse_stop_configuration
+        impulse_stop = impulse_stop_configuration(self.mission)
         from Interaction.firmware_pid_reset import reset_parameters
         self._firmware_reset_config = {key: mode[key] for key in (
             'reset_on_mode_change', 'reset_xy_on_scurve_transition') if key in mode}
@@ -470,6 +485,15 @@ class Controller:
         self.firmware_auto_brake_stop_min_peak = float(min_peak)
         level_scurve = (translation.get('behavior') == 'level_coast'
                         and (translation.get('level_coast') or {}).get('coast_command_mode') == 'scurve')
+        from Interaction.realtime_jerking import configure_realtime_jerking
+        self._firmware_realtime_jerking = configure_realtime_jerking(mode.get('realtime_jerking', False), decel)
+        if self._firmware_realtime_jerking is not None and (
+                not level_scurve or not (translation.get('level_coast') or {}).get('coasting_enabled', True)
+                or brake_mode != 'scurve' or profile.get('shape') != 'velocity_scurve'
+                or profile.get('state_matched_start') or profile.get('friction_from_interaction')
+                or stop > 0 or impulse_stop is not None):
+            raise ValueError('realtime_jerking requires a level_coast free-stop velocity_scurve '
+                             'without state matching, friction or a distance request')
         if level_scurve and self.args.controller_type != 'pid':
             raise ValueError('S-curve coast requires the PID controller')
         full_pose_scurve = (brake_mode == 'scurve'
@@ -509,10 +533,12 @@ class Controller:
                 'hlCommander.pRelScD': self.firmware_auto_brake_stop_distance_m,
                 'hlCommander.pRelScT': self.firmware_auto_brake_stop_max_time_s,
                 'hlCommander.pRelScB': self.firmware_auto_brake_stop_min_peak,
-                'hlCommander.pRelJoint': 0,
-                'hlCommander.pRelHost': 0,
                 'kalmanPRel.scEnable': 1,
             }
+            toc = getattr(getattr(self.cf.param, 'toc', None), 'toc', {})
+            for name in ('pRelJoint', 'pRelHost'):
+                if name in toc.get('hlCommander', {}):
+                    expected_mode['hlCommander.' + name] = 0
             if (getattr(self, 'firmware_brake_command_mode', 'attitude') == 'velocity'
                     or getattr(self, '_firmware_analytic_expected', {})):
                 expected_mode.update({'hlCommander.pRelVelCmd': 1, 'hlCommander.pRelAdapt': 0})
@@ -609,8 +635,7 @@ class Controller:
         if host_mode:
             required['hlCommander'] += ('pRelJoint', 'pRelHost')
         if scurve_mode:
-            required['hlCommander'] += ('pRelJoint', 'pRelHost',
-                                        'pRelScD', 'pRelScT', 'pRelScB')
+            required['hlCommander'] += ('pRelScD', 'pRelScT', 'pRelScB')
             required['kalmanPRel'] += ('scEnable',)
         if velocity_mode:
             required['hlCommander'] += ('pRelVelCmd', 'pRelAdapt')
@@ -629,13 +654,27 @@ class Controller:
             # Explicitly clear a previous measured-speed gate on the same FC.
             curve_expected['hlCommander.pRelHoldG'] = 0
         capabilities = {'hlCommander.pRelEnd': 1} if analytic.get('hlCommander.pRelHold') == 3 else {}
+        realtime_jerking = getattr(self, '_firmware_realtime_jerking', None)
         request_opt_in = (getattr(self, '_firmware_stop_deceleration_explicit', False) or
                           (bool(analytic) and self.firmware_auto_brake_stop_distance_m > 0))
+        if realtime_jerking is not None:
+            capabilities['hlCommander.pRelRTJVer'] = 1
+            request_opt_in = True
+        from Interaction.impulse_stop import configuration as impulse_stop_configuration
+        impulse_stop = impulse_stop_configuration(self.mission)
+        if impulse_stop is not None:
+            capabilities['hlCommander.pRelImpVer'] = 1
+            request_opt_in = True
+        endpoint_control = (impulse_stop or {}).get('endpoint_tracking', False)
+        if endpoint_control or 'pRelImpEnd' in toc.get('hlCommander', {}):
+            curve_expected['hlCommander.pRelImpEnd'] = int(endpoint_control)
         if request_opt_in:
             capabilities['hlCommander.pRelReqVer'] = 1
         if request_opt_in or 'pRelScA' in toc.get('hlCommander', {}):
             curve_expected['hlCommander.pRelScA'] = (
                 getattr(self, 'firmware_auto_brake_stop_deceleration_m_s2', 3.6) if velocity_mode else 3.6)
+            if realtime_jerking is not None:
+                curve_expected['hlCommander.pRelScA'] = realtime_jerking.max_deceleration_m_s2
         if request_opt_in:
             curve_expected.update({'hlCommander.pRelScD':self.firmware_auto_brake_stop_distance_m,
                 'hlCommander.pRelScT':self.firmware_auto_brake_stop_max_time_s})
@@ -803,8 +842,7 @@ class Controller:
                                     str(self.firmware_auto_brake_stop_min_peak))
         if 'scEnable' in toc.get('kalmanPRel', {}):
             self.cf.param.set_value('kalmanPRel.scEnable', '1' if scurve_mode else '0')
-        # Clear stale experimental switches when selecting either legacy mode.
-        # Old firmware without these optional parameters remains supported.
+        # Clear any compiled-in host-planner switches in firmware-managed modes.
         for name in ('pRelJoint', 'pRelHost'):
             if name in toc.get('hlCommander', {}):
                 self.cf.param.set_value('hlCommander.' + name,
@@ -1353,6 +1391,28 @@ class Controller:
             raise Exception(f"No mission found for drone {self.args.drone_id}")
         else:
             self.mission = self.missions[0]
+            from Interaction import fc_kid_active
+            self._fc_kid_active = any(fc_kid_active.requested(m) for m in self.missions)
+            if self._fc_kid_active:
+                fc_kid_active.check_launch(self)
+            if (getattr(self.args, 'interaction', False) and not getattr(self.args, 'ground_test', False)
+                    and self.mission['drones'][self.args.drone_id].get('interaction') == 'pusher'):
+                from Interaction.guarded_waypoint import GuardedWaypoint
+                if (self.args.drone_id != 'lb11' or not self.args.vicon
+                        or self.args.vicon_mode != 'pointcloud' or self.args.droneless):
+                    raise ValueError('interaction: pusher requires lb11 with Vicon pointcloud')
+                peer = self._get_drone_by_id('lb12')
+                if not peer or 'lb12' not in self.mission['drones']:
+                    raise ValueError('interaction: pusher requires lb12 in this mission')
+                pusher = self.mission['drones']['lb11']
+                if 'pusher_waypoint' not in pusher:
+                    raise ValueError('interaction: pusher requires lb11.pusher_waypoint')
+                self._guarded_waypoint = GuardedWaypoint(
+                    pusher['target'][:3], pusher['pusher_waypoint'], peer['init_pos'],
+                    self.mission['drones']['lb12']['target'][:3],
+                )
+                # The single-role aircraft still receives the full interaction policy.
+                self.mission = {**self.mission, 'Interaction': {'action': 'pusher', 'config': {}}}
             if getattr(self.args, 'crazysim', False):
                 # This marker is injected locally and cannot be supplied by a
                 # downloaded hardware mission to bypass flight calibration.
@@ -1461,7 +1521,16 @@ class Controller:
                            source_metadata=getattr(self.args, 'vicon_source_metadata', False),
                            async_callbacks=getattr(self.args, 'vicon_async_callbacks', False), **mocap_options)
 
-        if self.args.vicon_mode == "rigidbody":
+        waypoint = getattr(self, '_guarded_waypoint', None)
+        if waypoint is not None:
+            def on_lb11_pose(frame):
+                if waypoint.observe('lb11', frame):
+                    on_pose(frame)
+
+            self.mocap.subscribe_point(self.args.init_pos, on_lb11_pose, name='lb11')
+            self.mocap.subscribe_point(waypoint.peer_initial_position,
+                                       lambda frame: waypoint.observe('lb12', frame), name='lb12')
+        elif self.args.vicon_mode == "rigidbody":
             logger.info(f"Subscribing to RigidBody: {self.args.obj_name}")
             self.mocap.subscribe_object(self.args.obj_name, on_pose)
         elif self.args.vicon_mode == "pointcloud":
@@ -1852,7 +1921,9 @@ class Controller:
             if getattr(self.args, 'crazysim', False):
                 self.cf.param.set_value('hlCommander.pRelVel', '0')
             try:
-                if (not tracking_lost and self.init_coord is not None
+                # A guarded waypoint abort must descend without another horizontal leg.
+                if (getattr(self, '_guarded_waypoint', None) is None
+                        and not tracking_lost and self.init_coord is not None
                         and all(v is not None and math.isfinite(v)
                                 for v in (current_x, current_y, current_z))):
                     initial_x, initial_y, _ = self.init_coord
@@ -2135,6 +2206,9 @@ class Controller:
                 )
                 from Interaction.estimator_hover_live import add_capture_logs
                 selected = add_capture_logs(selected, self.mission, self.cf, self.args)
+                if getattr(self, '_fc_kid_active', False):
+                    from Interaction import fc_kid_active
+                    selected = {**selected, fc_kid_active.GROUP: fc_kid_active.log_block()}
                 self.log_manager.init_cf_logger(
                     self.cf, selected,
                     self.args.cf_log_period,
@@ -2314,7 +2388,11 @@ class Controller:
                 (translation.get('level_coast') or {}).get('coast_command_mode') == 'scurve'):
             required['POSITION_HANDOFF'] = ('controller.roll', 'controller.pitch')
         from Interaction.terminal_shadow import log_groups as terminal_shadow_logs
-        for name, fields in terminal_shadow_logs(self.mission).items():
+        from Interaction.impulse_stop import log_groups as impulse_stop_logs
+        from Interaction.push_force_rendering import log_groups as push_force_logs
+        diagnostic_groups = (terminal_shadow_logs(self.mission) | impulse_stop_logs(self.mission)
+                             | push_force_logs(self.mission))
+        for name, fields in diagnostic_groups.items():
             required[name] = tuple(field for field in fields if field != 'log_period_ms')
         run = getattr(self.args, 'contact_attitude_run', None)
         if run in (2, 3):
@@ -2515,6 +2593,11 @@ class Controller:
         else:
             self._activate_pid_controller()
         self._activate_high_level_commander()
+        if (getattr(self, '_guarded_waypoint', None) is not None and
+                'pRelAuto' in self.cf.param.toc.toc.get('hlCommander', {})):
+            from Interaction.firmware_parameter_confirmation import confirm_firmware_mode_parameters
+            self.cf.param.set_value('hlCommander.pRelAuto', '0')
+            confirm_firmware_mode_parameters(self.cf.param, expected={'hlCommander.pRelAuto': 0})
         if self.use_flowdeck:
             self._set_pid_values(self.cfg.PID_VALUES_FLOWDECK)
         else:
@@ -2561,6 +2644,19 @@ class Controller:
         else:
             self._setup_firmware_pid_reset_params()
 
+        translation = (self.mission or {}).get('Interaction', {}).get('config', {})
+        if translation.get('behavior') == 'level_coast':
+            from Interaction.direct_pwm_replay import configuration as pwm_replay_configuration, prepare as prepare_pwm_replay
+            from Interaction.push_force_rendering import configuration, prepare
+            push_force = configuration(translation.get('level_coast') or {})
+            pwm_replay = pwm_replay_configuration(translation, push_force)
+            if push_force is not None:
+                if self.args.controller_type != 'pid':
+                    raise ValueError('FC push rendering requires the PID controller')
+                prepare(self.cf, push_force)
+            if pwm_replay is not None:
+                prepare_pwm_replay(self.cf, pwm_replay)
+
         self._prepare_offboard_yaw_damping()
         self._prepare_offboard_position_control()
 
@@ -2574,6 +2670,9 @@ class Controller:
         if self.args.ground_test or self.args.skip_arm:
             return
 
+        if getattr(self, '_fc_kid_active', False):
+            from Interaction.fc_kid_active import preflight
+            preflight(self)
         self.verify_firmware_pid_reset_ready()
         self.verify_contact_attitude_final_prearm_ready()
         position_pid = getattr(self, '_offboard_position_pid', None)
@@ -3160,7 +3259,14 @@ class Controller:
                 self._safe_sleep(30)
                 return
 
-            if self.mission.get('Interaction', {}).get('config', {}).get('behavior') == 'prev':
+            waypoint = getattr(self, '_guarded_waypoint', None)
+            if waypoint is not None:
+                waypoint.run(self.hl_commander.go_to, self._safe_sleep, self.args.init_yaw,
+                             self.log_manager.add_log_entry, self.push_socket.send_json)
+            elif getattr(self, '_fc_kid_active', False):
+                logger.info('LB12 FC KID: holding a fixed position for a single contact.')
+                self.run_multiple_orchestrated_missions()
+            elif self.mission.get('Interaction', {}).get('config', {}).get('behavior') == 'prev':
                 logger.info('Prev behavior: running SFL position hold without interaction detection.')
                 self.run_multiple_orchestrated_missions()
             elif self.args.intractable_illumination:
@@ -3266,6 +3372,8 @@ class Controller:
         except Exception as e:
             logging.error(f"Interaction Error: {e}\n")
             if (getattr(self, 'firmware_auto_brake_enabled', False) or
+                    getattr(self, '_fc_kid_active', False) or
+                    getattr(self, '_guarded_waypoint', None) is not None or
                     (self.mission or {}).get('Interaction', {}).get('config', {}).get('behavior') in ('level_coast', 'prev') or
                     getattr(self.args, 'contact_attitude_run', None) is not None):
                 raise
@@ -3276,7 +3384,8 @@ class Controller:
                 == 'post-release-15state'
             ):
                 self.cf.param.set_value('kalmanPRel.controlRp', '0')
-            if not getattr(self, 'firmware_auto_brake_enabled', False):
+            if (getattr(self, '_guarded_waypoint', None) is None
+                    and not getattr(self, 'firmware_auto_brake_enabled', False)):
                 self.ll_commander.send_notify_setpoint_stop()
 
     def calibration_switch(self):
@@ -3506,7 +3615,10 @@ class Controller:
         elif led_color is not None:
             self.led.show_single_color(led_color)
 
-        if follow:
+        if getattr(self, '_fc_kid_active', False):
+            from Interaction.fc_kid_active import run_hold
+            run_hold(self, (x, y, z, yaw), delta_t)
+        elif follow:
             leader_id = follow['id']
             leader_drone = self._get_drone_by_id(leader_id)
             if leader_drone:
@@ -4022,6 +4134,10 @@ class Controller:
                         handle_command(self, msg)
                     elif msg.get('cmd') == 'START':
                         return True
+                    elif msg.get('cmd') == 'PUSHER_MOVE' and msg.get('id') == self.args.drone_id:
+                        waypoint = getattr(self, '_guarded_waypoint', None)
+                        if waypoint is not None:
+                            waypoint.request(msg.get('action'), msg.get('sequence'))
                 except zmq.Again:
                     pass
 

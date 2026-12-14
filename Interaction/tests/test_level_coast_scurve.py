@@ -3,7 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from Interaction.level_coast_scurve import ContactEstimatorSelector, FirmwareSCurveCoast
-from Interaction.post_release_firmware_control_event import FirmwareReleaseRejectedError
+from Interaction.post_release_firmware_control_event import FirmwareBrakeMonitor, FirmwareReleaseRejectedError
+from Interaction.realtime_jerking import configure_realtime_jerking
 from Interaction.tests.test_firmware_parameter_confirmation import AsyncParams
 from Interaction.tests import test_firmware_auto_brake_preflight as preflight
 from Interaction.tests import test_scurve_firmware_preflight as scurve_preflight
@@ -105,8 +106,87 @@ class ContactEstimatorTests(unittest.TestCase):
         self.assertIn(('hlCommander.pRelHoldG', '0'), writes)
         self.assertEqual(writes[-1], ('hlCommander.pRelAuto', '1'))
 
+        brake['realtime_jerking'] = True
+        control.prepare_firmware_auto_brake()
+        params.set_value.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, 'pRelRTJVer'):
+            control._setup_firmware_auto_brake_params()
+        params.set_value.assert_not_called()
+        for name, value in {'pRelRTJVer': '1', 'pRelReqVer': '1', 'pRelScA': '3.6'}.items():
+            params.toc.toc['hlCommander'][name] = None
+            params.replies['hlCommander.' + name] = value
+        control._setup_firmware_auto_brake_params()
+        self.assertIn('hlCommander.pRelRTJVer', params.requested)
+        self.assertEqual(params.set_value.call_args_list[-1].args, ('hlCommander.pRelAuto', '1'))
+
 
 class FirmwareSCurveAdmissionTests(unittest.TestCase):
+    def test_confirmed_hold_remains_monitored_until_pi_takes_over(self):
+        from Interaction.interactions import StaleLocalizationError
+
+        for loss, error, message in (
+                ('stage', RuntimeError, 'left terminal hold'),
+                ('telemetry', StaleLocalizationError, 'status log exceeded bounded grace')):
+            with self.subTest(loss=loss):
+                packet = {'hlCommander.pRelAutoSt': 4, 'hlCommander.pRelReady': 1}
+                owner = SimpleNamespace(mission={'Interaction': {'config': {
+                    'wrench_interaction': {'firmware_auto_brake': {}}}}},
+                    _firmware_brake_status_snapshot=Mock(return_value=(packet, 1001.)),
+                    _check_firmware_brake_monitor_safety=Mock(), _log_event=Mock(),
+                    check_interaction_boundary=Mock())
+                curve = FirmwareSCurveCoast(owner, SimpleNamespace(), defer_estimator_restore=True)
+                curve.active = True
+                curve.started_at = 0.
+                curve.monitor = FirmwareBrakeMonitor(started_monotonic_s=0.,
+                    baseline_receipt_time_s=1000., baseline_timeouts=0)
+                completion = curve.completion = MagicMock()
+                completion.wait.return_value = {'hold_position_m': [0., 0., 1.]}
+                with patch('Interaction.level_coast_scurve.time.time', return_value=1001.) as wall_time:
+                    self.assertTrue(curve.poll(1.))
+                    if loss == 'stage':
+                        packet['hlCommander.pRelAutoSt'] = 2
+                        owner._firmware_brake_status_snapshot.return_value = (packet, 1001.1)
+                        wall_time.return_value = 1001.1
+                        failed_at = 1.1
+                    else:
+                        wall_time.return_value = 1001.9
+                        failed_at = 1.9
+                    with self.assertRaisesRegex(error, message):
+                        curve.poll(failed_at)
+                completion.acknowledge.assert_called_once()
+                self.assertEqual(owner._check_firmware_brake_monitor_safety.call_count, 2)
+
+    def test_realtime_jerking_uses_current_speed_on_each_release(self):
+        owner = SimpleNamespace(
+            cf=SimpleNamespace(), mission={'Interaction': {'config': {
+                'wrench_interaction': {'firmware_auto_brake': {'realtime_jerking': True}}}}},
+            lo_commander=SimpleNamespace(send_zdistance_setpoint=Mock()),
+            _firmware_brake_status_snapshot=lambda: ({}, 1.), _log_event=Mock())
+        curve = FirmwareSCurveCoast(owner, SimpleNamespace())
+        with patch('Interaction.level_coast_scurve.FirmwareHoldNotification'), \
+                patch('Interaction.level_coast_scurve.handoff_pi_release_to_firmware', return_value={}) as send:
+            for speed, requested in ((1., 1.2 * 1.75 / 3.6), (.1, .15)):
+                self.assertTrue(curve.begin(height=1., release_monotonic_s=1., velocity_xy=(0., speed)))
+                self.assertAlmostEqual(send.call_args.kwargs['jerking_duration_s'], requested)
+                event = owner._log_event.call_args.args[1]
+                self.assertAlmostEqual(event['pi_minimum_jerking_s'], 1.75 * speed / 3.6)
+                self.assertAlmostEqual(event['pi_requested_jerking_s'], requested)
+                curve.cancel()
+            with self.assertRaisesRegex(RuntimeError, 'exceeds the configured limit'):
+                curve.begin(height=1., release_monotonic_s=1., velocity_xy=(0., 6.))
+            self.assertEqual(send.call_count, 2)
+
+    def test_airframe_limits_can_control_the_deceleration_cap_and_jerking_time(self):
+        calibration = dict(mass_kg=.2, max_total_thrust_n=2.2, tilt_limit_deg=10,
+                           roll_inertia_kg_m2=.002, pitch_inertia_kg_m2=.003, tilt_torque_nm=.01)
+        planner = configure_realtime_jerking(calibration, 3.6)
+        self.assertLess(planner.max_deceleration_m_s2, 2.)
+        plan = planner.at_release((.2, 0.), 3.)
+        self.assertGreater(plan['pi_minimum_jerking_s'], 1.75 * .2 / planner.max_deceleration_m_s2)
+        self.assertAlmostEqual(plan['pi_requested_jerking_s'], 1.2 * plan['pi_minimum_jerking_s'])
+        with self.assertRaisesRegex(ValueError, 'enough total thrust'):
+            configure_realtime_jerking({**calibration, 'max_total_thrust_n': 1.9}, 3.6)
+
     def attempt(self, reason, detail, *, ack_errno=34, fresh=True):
         packet = {'hlCommander.pRelRejR': reason, 'hlCommander.pRelRejD': detail}
         owner = SimpleNamespace(

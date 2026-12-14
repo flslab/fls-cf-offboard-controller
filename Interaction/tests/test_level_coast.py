@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
@@ -7,7 +8,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from controller import Controller, LowBatteryException
-from Interaction.interactions import InteractionsControl, StaleLocalizationError, BoundaryExceededError
+from Interaction.interactions import (
+    InteractionsControl, StaleLocalizationError, BoundaryExceededError, ViconMotionUnavailable,
+)
 from Interaction.level_coast import (
     LevelCoastCycle, VelocityContactDetector, validate_level_coast,
 )
@@ -444,6 +447,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                             pressed_fn=lambda t:.08<=t<.16,
                             velocity_fn=lambda t:[.12 if .08<=t<.16 else .055 if t>=.3 else 0.,0.,0.],
                             vicon_velocity_fn=lambda t:[.12 if .08<=t<.27 else 0.,0.,0.],
+                            position_fn=lambda t:[.12*max(0., min(t,.27)-.08),0.,1.],
                             estimator_delay_s=.02)
                         capture=next(p for p in phases if p['phase']=='capture')
                         complete=next(p for p in phases if p['previous']=='capture' and p['phase']=='ready')
@@ -462,13 +466,77 @@ class LevelCoastLoopTests(unittest.TestCase):
                             restore=next(t for t,v in control.curve_clock['requests'] if v==2 and t>=capture['elapsed_s']-1e-6)
                             self.assertGreaterEqual(restore,commands[first][0])
 
+    def test_position_scurve_waits_for_vicon_settle_before_restoring_estimator(self):
+        motion_stops_at = .55
+        estimator_delay = .02
+
+        def vicon_velocity(t):
+            return [.12 if .08 <= t < motion_stops_at else 0., 0., 0.]
+
+        control, commands, phases, _ = self.run_scenario(
+            'model', command_mode='position', coast_command_mode='scurve',
+            duration=1.5, handoff_options={}, grace_start='release',
+            pressed_fn=lambda t: .08 <= t < .16, speed_fn=lambda t: vicon_velocity(t)[0],
+            vicon_velocity_fn=vicon_velocity, estimator_switch_at='detect',
+            position_fn=lambda t: [.12*max(0., min(t,motion_stops_at)-.08), 0., 1.],
+            estimator_delay_s=estimator_delay,
+        )
+        capture = next(p for p in phases if p['phase'] == 'capture')
+        restore = next(t for t, estimator in control.curve_clock['requests'] if estimator == 2)
+        complete = next(p for p in phases if p['previous'] == 'capture' and p['phase'] == 'ready')
+        self.assertLess(capture['elapsed_s'], motion_stops_at)
+        self.assertGreaterEqual(restore + 1e-6, motion_stops_at + .10)
+        self.assertGreaterEqual(complete['elapsed_s'] + 1e-6, restore + estimator_delay + .20)
+        capture_commands = [
+            estimator for (t, name, _), estimator in zip(commands, control.command_estimators)
+            if capture['elapsed_s'] - 1e-6 <= t <= restore and name == 'send_position_setpoint'
+        ]
+        self.assertTrue(capture_commands)
+        self.assertEqual(set(capture_commands), {3})
+        events = [call.args for call in control._log_event.call_args_list]
+        before_switch = next(d for _, d in events
+                             if d.get('reason') == 'position_capture_settled_on_estimator_3')
+        after_switch = next(d for name, d in events if name == 'Level Coast Position Capture Completed')
+        self.assertEqual(after_switch['position_handoff_anchor_m'], before_switch['hold_position_m'])
+
+    def test_position_scurve_hands_off_on_vicon_reversal_using_locked_release_direction(self):
+        reversal_at = .45
+        estimator_delay = .03
+        control, commands, phases, _ = self.run_scenario(
+            'model', command_mode='position', coast_command_mode='scurve',
+            duration=.8, handoff_options={}, grace_start='release', grace_time=0.,
+            pressed_fn=lambda t: .08 <= t < .16,
+            speed_fn=lambda t: .12 if t >= .08 else 0.,
+            force_direction_fn=lambda t: [-1., 0., 0.],
+            vicon_velocity_fn=lambda t: [.12 if t < reversal_at else -.06, 0., 0.],
+            position_fn=lambda t: [.12*min(t, reversal_at)-.06*max(0., t-reversal_at), 0., 1.],
+            estimator_switch_at='detect', estimator_delay_s=estimator_delay,
+        )
+        capture = next(p for p in phases if p['phase'] == 'capture')
+        self.assertLess(capture['elapsed_s'], reversal_at)
+        self.assertEqual(capture['interaction_direction_xy'], [-1., 0.])
+        restore = next(t for t, estimator in control.curve_clock['requests'] if estimator == 2)
+        self.assertAlmostEqual(restore, reversal_at)
+        self.assertTrue(any(t == restore and name == 'send_position_setpoint'
+                            for t, name, _ in commands))
+        complete = next(p for p in phases if p['previous'] == 'capture' and p['phase'] == 'ready')
+        self.assertGreater(complete['elapsed_s'], restore + estimator_delay)
+        self.assertLess(complete['elapsed_s'], restore + estimator_delay + .05)
+        events = [call.args for call in control._log_event.call_args_list]
+        started = next(d for name, d in events if name == 'Level Coast Position Capture Started')
+        self.assertEqual(started['capture_direction_xy'], [1., 0.])
+        reversal = next(d for _, d in events if d.get('reason') == 'position_capture_reverse_handoff')
+        self.assertAlmostEqual(reversal['forward_speed_m_s'], -.06)
+        np.testing.assert_allclose(complete['hold_position_m'], [.12*reversal_at, 0., 1.])
+
     def test_new_contact_preempts_capture_and_discards_anchor_for_every_coast(self):
         for coast in ('position','orientation','scurve'):
             control,commands,phases,_=self.run_scenario(coast_command_mode=coast,
                 command_mode='position',handoff_options={},duration=1.4,
                 grace_start='release',grace_time=.03,
                 pressed_fn=lambda t:.08<=t<.16 or .4<=t<.48,
-                speed_fn=lambda t:.12 if .08<=t<.27 or .4<=t<.59 else 0.)
+                speed_fn=lambda t:.12 if .08<=t<.27 or .4<=t<.59 else 0.,
+                position_fn=lambda t:[.12*(max(0., min(t,.27)-.08)+max(0., min(t,.59)-.4)),0.,1.])
             self.assertTrue(any(p['previous']=='capture' and p['phase']=='contact' for p in phases))
             starts=[c for c in control._log_event.call_args_list if c.args[0]=='Level Coast Position Capture Started']
             self.assertEqual(len(starts),2)
@@ -532,6 +600,98 @@ class LevelCoastLoopTests(unittest.TestCase):
         self.assertGreaterEqual(waited,.10-1e-6)
         self.assertLessEqual(waited,.12)
 
+    def test_scurve_vicon_delay_keeps_firmware_in_control_until_fresh_capture(self):
+        control, commands, phases, _ = self.run_scenario(
+            coast_command_mode='scurve', command_mode='position', handoff_options={},
+            duration=1.2, scurve_completion_s=.24, pressed_fn=lambda t: .08 <= t < .16,
+            speed_fn=lambda t: .12 if .08 <= t < .20 else 0.,
+            vicon_unavailable_fn=lambda t: .24 <= t < .46)
+        capture = next(phase for phase in phases if phase['phase'] == 'capture')
+        release_time = control.curve_clock['releases'][0][0]
+        self.assertGreaterEqual(capture['elapsed_s'], .46 - 1e-6)
+        self.assertFalse(any(release_time < t < .46 - 1e-6 for t, _, _ in commands))
+        self.assertTrue(any(row.get('vicon_motion_unavailable')
+                            for row in control.log_manager.groups['wrench_observer']))
+        waits = [call.args[1] for call in control._log_event.call_args_list
+                 if call.args[0] == 'Level Coast Capture Waiting For Vicon']
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(waits[0]['control_owner'], 'firmware_endpoint_hold')
+
+    def test_scurve_capture_vicon_wait_is_bounded(self):
+        requested = []
+
+        def unavailable(t):
+            if t >= .24:
+                requested.append(t)
+                return True
+            return False
+
+        self.run_scenario(coast_command_mode='scurve', command_mode='position',
+                          handoff_options={}, fault='vicon_timeout', duration=1.2,
+                          pressed_fn=lambda t: .08 <= t < .16,
+                          vicon_unavailable_fn=unavailable)
+        self.assertGreaterEqual(requested[-1], .40)
+        self.assertLessEqual(requested[-1], .45)
+
+    def test_scurve_hold_defers_out_of_envelope_capture_without_ending_mission(self):
+        for recovery_s in (.18, None):
+            with self.subTest(recovery_s=recovery_s):
+                timing = {}
+
+                def command(logs, state_time, now, max_age, **kwargs):
+                    t = now - 1000.
+                    timing.setdefault('first', t)
+                    if recovery_s is None or t < timing['first'] + recovery_s - 1e-6:
+                        return [5.2467, .3623]  # Roll/pitch in the failed lb11 handoff.
+                    timing.setdefault('ready', t)
+                    return [0., 0.]
+
+                with patch('Interaction.level_coast.incoming_attitude_command', side_effect=command):
+                    control, commands, phases, _ = self.run_scenario(
+                        coast_command_mode='scurve', command_mode='position',
+                        handoff_options={}, duration=1.2,
+                        pressed_fn=lambda t: .08 <= t < .16,
+                        speed_fn=lambda t: .12 if .08 <= t < .20 else 0.)
+                events = [(call.args[0], call.args[1]) for call in control._log_event.call_args_list]
+                warning, = [data for name, data in events
+                            if name == 'Level Coast Capture Waiting For Attitude Envelope']
+                self.assertTrue(warning['warning_only'])
+                self.assertAlmostEqual(warning['incoming_acceleration_m_s2'], .90, places=2)
+                self.assertEqual(warning['max_brake_acceleration_m_s2'], .8)
+                finish = timing.get('ready', float('inf'))
+                self.assertFalse(any(timing['first'] - 1e-6 <= t < finish - 1e-6
+                                     for t, _, _ in commands))
+                self.assertFalse(any(value == 2 and timing['first'] - 1e-6 <= t < finish - 1e-6
+                                     for t, value in control.curve_clock['requests']))
+                self.assertEqual(sum(name == 'Level Coast Duration Completed' for name, _ in events), 1)
+                captures = [phase for phase in phases if phase['phase'] == 'capture']
+                if recovery_s is None:
+                    self.assertEqual(captures, [])
+                else:
+                    self.assertGreaterEqual(captures[0]['elapsed_s'], finish - 1e-6)
+
+    def test_new_contact_can_preempt_firmware_hold_while_attitude_is_out_of_envelope(self):
+        timing = {}
+
+        def command(logs, state_time, now, max_age, **kwargs):
+            timing.setdefault('first', now - 1000.)
+            return [5.25, .36]
+
+        def pressed(t):
+            return (.08 <= t < .16 or ('first' in timing
+                    and timing['first'] + .02 <= t < timing['first'] + .12))
+
+        with patch('Interaction.level_coast.incoming_attitude_command', side_effect=command):
+            control, commands, phases, _ = self.run_scenario(
+                coast_command_mode='scurve', command_mode='position', handoff_options={},
+                duration=1.2, grace_start='release', grace_time=.02, pressed_fn=pressed,
+                speed_fn=lambda t: .12 if pressed(t) else 0.)
+        contact = next(phase for phase in phases
+                       if phase['previous'] == 'coast' and phase['phase'] == 'contact')
+        self.assertFalse(any(timing['first'] - 1e-6 <= t < contact['elapsed_s'] - 1e-6
+                             for t, _, _ in commands))
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+
     def test_new_contact_preempts_scurve_capture_command_wait(self):
         from Interaction.position_handoff import (
             incoming_attitude_command, FreshAttitudeCommandUnavailable)
@@ -593,6 +753,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                     duplicate_times=(.68,),
                     pressed_fn=lambda t: .1 <= t < .2,
                     speed_fn=lambda t: .12 if .1 <= t < .3 else 0.,
+                    position_fn=lambda t: [.12*max(0., min(t,.3)-.1), 0., 1.],
                     force_config={'force_estimator': 'specific_force'})
                 refreshed = [c.args[1] for c in control._log_event.call_args_list
                     if c.args[0] == 'Level Coast Capture Refreshed During IMU Wait']
@@ -895,6 +1056,91 @@ class LevelCoastLoopTests(unittest.TestCase):
             self.run_scenario(coast_command_mode='scurve', release_rejection=(7, 6),
                               pressed_fn=lambda t: .08 <= t < .16)
 
+    def test_impulse_endpoint_handoff_sends_only_forward_rpi_correction(self):
+        request = {'stop_heading_rad': 0., 'stop_distance_m': .4, 'stop_limit_m': .8}
+        for along, valid_identity in ((.27, True), (.31, True), (.27, False)):
+            with self.subTest(along=along, valid_identity=valid_identity), patch(
+                    'Interaction.impulse_stop.configuration', return_value={'endpoint_tracking': True}), patch(
+                    'Interaction.impulse_stop.ImpulseStop.request', return_value=request):
+                control, commands, _, _ = self.run_scenario('model',
+                    coast_command_mode='scurve', handoff_options={}, duration=1.2,
+                    pressed_fn=lambda t: .08 <= t < .16, speed_fn=lambda t: 0.,
+                    position_fn=lambda t: [.25, .1, 1.],
+                    impulse_edge=(along, valid_identity))
+                events = control._log_event.call_args_list
+                completed = next(c.args[1] for c in events if c.args[0] == 'Level Coast S-Curve Completed')
+                self.assertEqual(completed['completion_condition'], 'impulse_endpoint_handoff')
+                corrections = [c.args[1] for c in events if c.args[0] == 'Impulse Position Correction Started']
+                hold_time = control.curve_clock['start'] + .12
+                after_hold = [args for t, name, args in commands
+                              if t >= hold_time and name == 'send_position_setpoint']
+                if valid_identity and along < .30:
+                    self.assertEqual(len(corrections), 1)
+                    self.assertAlmostEqual(corrections[0]['remaining_distance_m'], .03)
+                    np.testing.assert_allclose(corrections[0]['goal_m'], [.28, .1, 1.])
+                    self.assertTrue(any(args[0] > .25 for args in after_hold))
+                else:
+                    self.assertEqual(corrections, [])
+                    self.assertEqual(after_hold, [])
+                    self.assertTrue(any(c.args[0] == 'Level Coast Position Capture Completed'
+                        and c.args[1]['capture_owner'] == 'firmware' for c in events))
+                    self.assertEqual(any(c.args[0] == 'Impulse Position Correction Skipped'
+                        for c in events), not valid_identity)
+
+    def test_mass_emulation_dispatches_both_contact_modes_and_hands_off_impulse(self):
+        for mass in (.089, .356):
+            with self.subTest(mass=mass):
+                control, _, phases, _ = self.run_scenario(
+                    'model', duration=.45, coast_command_mode='scurve', handoff_options={},
+                    estimator_switch_at='never', scurve_completion_s=1., push_mass_kg=mass,
+                    push_assist_limit=2.,
+                    pressed_fn=lambda t: .08 <= t < .20,
+                    speed_fn=lambda t: .08 if .08 <= t < .24 else 0.)
+                contact = next(p for p in phases if p['phase'] == 'contact')
+                handoff = next(c.args[1] for c in control._log_event.call_args_list
+                               if c.args[0] == 'Firmware Post-Release Brake Handoff')
+                self.assertGreater(handoff['impulse_ns'], 0.)
+                self.assertGreater(handoff['stop_distance_m'], 0.)
+                integrated_speed = handoff['impulse_ns'] / mass
+                if mass < .17:
+                    self.assertEqual(contact['command_mode'], 'position_follow')
+                    reference = [row for row in control.log_manager.groups['wrench_observer']
+                                 if 'position_inertial_reference_xy_m' in row]
+                    self.assertGreater(reference[-1]['position_inertial_reference_xy_m'][0],
+                                       reference[0]['position_inertial_reference_xy_m'][0])
+                    self.assertTrue(any(row['position_push_assist_acceleration_xy_m_s2'][0] > 0.
+                                        for row in reference))
+                    self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], .08 + integrated_speed)
+                    control.cf.send_packet.assert_not_called()
+                else:
+                    self.assertEqual(contact['command_mode'], 'firmware_push_render')
+                    self.assertFalse(any('position_push_assist_acceleration_xy_m_s2' in row
+                                         for row in control.log_manager.groups['wrench_observer']))
+                    self.assertAlmostEqual(handoff['virtual_release_speed_m_s'], integrated_speed)
+                    control.cf.send_packet.assert_called()
+
+    def test_direct_pwm_replay_sends_extended_contact_commands_and_hands_off(self):
+        import struct
+
+        control, _, phases, _ = self.run_scenario(
+            'model', duration=.45, coast_command_mode='scurve', handoff_options={},
+            estimator_switch_at='never', scurve_completion_s=1., push_mass_kg=.356,
+            pwm_replay_options={'profile': 'slide10_push1', 'torque_to_pwm_ratio': 8.},
+            pressed_fn=lambda t: .08 <= t < .20,
+            speed_fn=lambda t: .08 if .08 <= t < .24 else 0.,
+            force_direction_fn=lambda t: [0., 1., 0.])
+        contact = next(phase for phase in phases if phase['phase'] == 'contact')
+        self.assertEqual(contact['command_mode'], 'firmware_direct_pwm')
+        packets = [struct.unpack('<BffffHH', call.args[0].data)
+                   for call in control.cf.send_packet.call_args_list]
+        self.assertGreater(len(packets), 2)
+        self.assertTrue(all(packet[:3] == (12, 0., 1.) for packet in packets))
+        self.assertTrue(any(packet[4] > 0. for packet in packets))
+        self.assertEqual([packet[5] for packet in packets], [1] * len(packets))
+        self.assertEqual([packet[6] for packet in packets], list(range(1, len(packets) + 1)))
+        self.assertEqual(len(control.curve_clock['releases']), 1)
+        self.assertEqual(control.cf._direct_pwm_replay.status, 'idle')
+
     def run_scenario(self, detector='potentiometer', *, duration=.85, fault=None,
                      grace_start='speed_threshold', grace_time=.10,
                      pressed_fn=None, speed_fn=None, follow_yaw=False,
@@ -903,11 +1149,12 @@ class LevelCoastLoopTests(unittest.TestCase):
                      sensor_present=True, sensor_fresh=True, command_mode='orientation',
                      position_options=None, coast_command_mode=None, duplicate_times=(),
                      velocity_fn=None, force_direction_fn=None, record_potentiometer=False,
-                     vicon_velocity_fn=None, scurve_completion_s=.12, estimator_delay_s=0.,
+                     vicon_velocity_fn=None, position_fn=None, scurve_completion_s=.12, estimator_delay_s=0.,
                      curve_fault=None, estimator_switch_at=None, force_config=None,
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
-                     initial_motion_options=None):
+                     initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None,
+                     push_mass_kg=None, push_assist_limit=None, pwm_replay_options=None):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -932,12 +1179,25 @@ class LevelCoastLoopTests(unittest.TestCase):
             config['level_coast']['coast_command_mode'] = coast_command_mode
         if position_options is not None:
             config['level_coast']['position_control'] = position_options
+        if push_assist_limit is not None:
+            config['level_coast']['max_push_acceleration_m_s2'] = push_assist_limit
+        bounds = dict(x_min=-1, x_max=1, y_min=-1, y_max=1, z_min=.3, z_max=2)
         if coast_command_mode == 'scurve':
             config['wrench_interaction_profile'] = 'level_coast'
             config['wrench_interaction'].pop('firmware_auto_brake')
-            config = resolve_mission_profiles({'Interaction': {'config': config}})['Interaction']['config']
+            if push_mass_kg is not None:
+                config['level_coast']['push_mass_emulation'] = True
+                config['wrench_interaction'].update(force_estimator='specific_force', firmware_auto_brake={
+                    'impulse_stop': {'mass_kg': push_mass_kg, 'friction_mu': .03,
+                                     'max_distance_m': .65, 'boundary_margin_m': .2}})
+            config = resolve_mission_profiles({'Interaction': {'config': config},
+                                               'boundary_limits': bounds})['Interaction']['config']
         if force_config is not None:
             config['wrench_interaction'].update(force_config)
+        if pwm_replay_options is not None:
+            config['level_coast']['direct_pwm_replay'] = pwm_replay_options
+        if impulse_edge is not None:
+            config['wrench_interaction']['firmware_auto_brake']['impulse_stop'] = {'endpoint_tracking': True}
         original = copy.deepcopy(config)
         clock = {'t': 0.}
         control = InteractionsControl.__new__(InteractionsControl)
@@ -945,10 +1205,24 @@ class LevelCoastLoopTests(unittest.TestCase):
         control.ctrl_rate = 100
         control.mission = {'Interaction': {'config': config},
                            'drones': {'lb11': {'target': [0, 0, 1, target_yaw]}}}
-        control.bounds = dict(x_min=-1, x_max=1, y_min=-1, y_max=1, z_min=.3, z_max=2)
+        control.bounds = bounds
         control.lo_commander = FakeCommander()
         control.hl_commander = FakeCommander()
         control.cf = SimpleNamespace(param=SimpleNamespace(set_value=Mock(), set_value_raw=Mock()))
+        mass_telemetry = nullcontext()
+        if push_mass_kg is not None:
+            from Interaction.push_force_rendering import configuration as push_force_configuration
+            control.mission['boundary_limits'] = bounds
+            control.cf.send_packet = Mock()
+            control.cf._push_force_rendering = push_force_configuration(config['level_coast'])
+            if pwm_replay_options is not None:
+                from Interaction.direct_pwm_replay import DirectPwmReplay, configuration as pwm_config
+                control.cf._direct_pwm_replay = DirectPwmReplay(pwm_config(config, control.cf._push_force_rendering))
+            mass_telemetry = patch('Interaction.level_coast.SpecificForceTelemetry', return_value=SimpleNamespace(
+                diagnostics={'imu_age_s': 0.} if pwm_replay_options is not None else {}, config={'max_sample_age_s': .1},
+                read=lambda _logs, state, _now: dict(
+                    imu_timestamp=state['time'], specific_force_body_m_s2=[0., 0., 9.81],
+                    gyro_body_rad_s=[0., 0., 0.])))
         control.cf._offboard_yaw_damping_active = False
         curve_clock = {'start': None, 'estimator': 2, 'requested': 2, 'due': 0.,
                        'releases': [], 'requests': [], 'closed': 0}
@@ -1005,7 +1279,8 @@ class LevelCoastLoopTests(unittest.TestCase):
                     pass
                 def wait(self, _):
                     if clock['t'] >= curve_clock['start'] + scurve_completion_s:
-                        return dict(**self.identity, hold_position_m=[.25, .1, 1.], hold_yaw_rad=0.)
+                        return dict(**self.identity, hold_position_m=[.25, .1, 1.], hold_yaw_rad=0.,
+                                    firmware_hold_us_mod32=1234)
         if 'position' in (command_mode, coast_command_mode) or handoff_options is not None:
             from Interaction.tests.test_position_follow import parameters
             control.cf._offboard_position_pid = SimpleNamespace(prepared=fault != 'pid', parameters=parameters())
@@ -1040,9 +1315,18 @@ class LevelCoastLoopTests(unittest.TestCase):
         if handoff_options is not None:
             original_nearest = control.log_manager.get_nearest_group_log_data
             original_latest = control.log_manager.get_latest_group_log_time
-            control.log_manager.get_nearest_group_log_data = lambda group, stamp: (
-                ({'controller.roll': 0., 'controller.pitch': 0., 'time': 1000.+clock['t']}, 0.)
-                if group == 'POSITION_HANDOFF' else original_nearest(group, stamp))
+            def nearest(group, stamp):
+                if group == 'POSITION_HANDOFF':
+                    return {'controller.roll': 0., 'controller.pitch': 0., 'time': 1000.+clock['t']}, 0.
+                if group == 'IMPULSE_EDGE' and impulse_edge is not None:
+                    along, valid_identity = impulse_edge
+                    _, event = curve_clock['releases'][-1]
+                    return {'prTerm.session': event['session_id'],
+                            'prTerm.seq': event['sequence'] - int(not valid_identity),
+                            'prTerm.impTarget': .30, 'prTerm.impAlong': along,
+                            'prTerm.impStatus': 1, 'prTerm.impValid': 1}, 0.
+                return original_nearest(group, stamp)
+            control.log_manager.get_nearest_group_log_data = nearest
             control.log_manager.get_latest_group_log_time = lambda group: (
                 1000.+clock['t'] if group == 'POSITION_HANDOFF' else original_latest(group))
         control._log_event = Mock()
@@ -1082,8 +1366,11 @@ class LevelCoastLoopTests(unittest.TestCase):
             speed = .12 if .08 <= t < .3 or .52 <= t < .66 else .02 if t >= .3 else 0.
             if speed_fn is not None:
                 speed = speed_fn(t)
+            position = np.asarray(position_fn(t) if position_fn else [t/10, 0., 1.], dtype=float)
+            if fault == 'boundary' and t >= .2:
+                position[0] = 2.
             return dict(time=1000.+t-(.2 if fault == 'state' and t >= .2 else 0),
-                position=np.array([2. if fault == 'boundary' and t >= .2 else t/10, 0., 1.]),
+                position=position,
                 velocity=np.asarray(velocity_fn(t) if velocity_fn else [speed, 0., 0.], dtype=float),
                 attitude_rpy=np.array([0., 0., np.radians(yaw_fn(t) if yaw_fn else 0.)]),
                 angular_velocity=np.array([0., 0., np.radians(yaw_rate_fn(t) if yaw_rate_fn else 0.)]),
@@ -1114,6 +1401,8 @@ class LevelCoastLoopTests(unittest.TestCase):
         control._vicon_velocity_reference_for_onboard_state = vicon_velocity
         def vicon_motion(reference_state, *, max_time_skew_s):
             self.assertEqual(max_time_skew_s, .035)
+            if vicon_unavailable_fn is not None and vicon_unavailable_fn(clock['t']):
+                raise ViconMotionUnavailable('test delayed Vicon frame')
             velocity, stamp, skew = vicon_velocity(reference_state, max_time_skew_s=None)
             return reference_state['position'].copy(), velocity, stamp, skew
         control._vicon_motion_reference_for_onboard_state = vicon_motion
@@ -1137,10 +1426,10 @@ class LevelCoastLoopTests(unittest.TestCase):
                     'boundary':BoundaryExceededError, 'motor':RuntimeError, 'sensor':RuntimeError,
                     'yaw':RuntimeError, 'yaw_switch':RuntimeError, 'target':BoundaryExceededError,
                     'pid':RuntimeError, 'vicon':StaleLocalizationError,
-                    'capture_age':StaleLocalizationError}
+                    'capture_age':StaleLocalizationError, 'vicon_timeout': ViconMotionUnavailable}
         if fault == 'target':
             control.bounds['x_max'] = .05
-        with patch('Interaction.level_coast.time.time', side_effect=lambda:1000.+clock['t']), \
+        with mass_telemetry, patch('Interaction.level_coast.time.time', side_effect=lambda:1000.+clock['t']), \
                 patch('Interaction.level_coast.DETECTION_TO_ORI_DELAY_S', ori_delay), \
                 patch('Interaction.level_coast.time.monotonic', side_effect=lambda:clock['t']), \
                 patch('Interaction.level_coast.apply_detection_calibration', side_effect=lambda c,*_:c), \

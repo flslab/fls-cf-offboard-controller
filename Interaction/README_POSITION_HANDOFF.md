@@ -20,8 +20,8 @@ command; S-curve requires fresh `controller.roll/pitch` telemetry in the
 `POSITION_HANDOFF` group at 50 Hz.
 A smooth blend and a jerk bound bring the nominal acceleration toward damping
 the measured Vicon XY velocity.
-Capture requires continuous low speed, tilt, angular rate and acceleration.
-The physical hover anchor is captured from Vicon only after this settling gate.
+Ordinary capture requires continuous low speed, tilt, angular rate and acceleration.
+The settling gate locks the physical hover anchor from Vicon.
 During hover, an outer position/velocity correction retains this anchor while
 the sent position packet remains responsive to the FC state estimate.
 The anchor and the packet target are intentionally different when FC velocity
@@ -29,11 +29,20 @@ differs from Vicon velocity.
 
 For S-curve, offboard sends no low-level packets during the firmware curve.
 After confirmed completion, the compensated position stream begins while
-estimator 3 is still selected; estimator 2 is requested after the first packet.
-Capture cannot complete until the acknowledgement and a further fresh-state
-interval have been observed.
-This is not an atomic firmware change: state telemetry and command transport
-delay can still produce a short mismatch during the switch.
+estimator 3 is still selected. With position control during contact and no
+impulse endpoint, the ordinary path requests estimator 2 after settling on
+estimator 3. Capture completes after the acknowledgement and a fresh-state interval.
+
+In that path, the Vicon velocity at the start of braking sets the forward axis
+when its speed is at least 0.03 m/s. At lower speeds the locked contact direction
+supplies the axis. During capture, the longitudinal reference can only move
+forward and the lateral reference stays on the line through the capture point.
+A fresh Vicon sample moving backward faster than 0.01 m/s along the axis, or
+0.005 m behind the furthest forward point, locks the hover anchor on that line.
+Offboard then sends the compensated position packet and requests estimator 2
+in the same loop. A fresh state and Vicon sample after the acknowledgement
+complete the transfer without the ordinary settling dwell. The hover controller
+keeps correcting toward the locked anchor throughout the transfer.
 
 `grace_start: release` retains its release-time origin and permits re-contact
 during capture once the configured grace expires.
@@ -107,6 +116,8 @@ Omission uses these defaults.
 | `enabled` | `true` | Common capture/compensated hover for all coasting modes |
 | `transition_s` | 0.25 s | Quintic blend from outgoing acceleration |
 | `max_jerk_m_s3` | 2.0 m/s³ | Nominal acceleration slew limit |
+| `scurve_brake_release_s` | 0.08 s | Blend time for shedding inherited S-curve braking along the push |
+| `scurve_brake_release_max_jerk_m_s3` | 4.0 m/s³ | Combined slew limit during the faster release of inherited braking |
 | `settle_speed_m_s` | 0.02 m/s | Full XY Vicon speed gate |
 | `settle_tilt_deg` | 0.5° | Roll/pitch vector norm gate |
 | `settle_rate_deg_s` | 5°/s | Roll/pitch rate norm gate |
@@ -120,6 +131,11 @@ Omission uses these defaults.
 
 The existing `position_control.max_brake_acceleration_m_s2` (0.8 m/s²) and
 `position_control.max_offset_m` (0.6 m) also constrain capture.
+When S-curve position capture settles on estimator 3 before restoration, the
+first position packet matches the outgoing roll/pitch command. During the
+blend, inherited acceleration against the push can approach zero faster.
+Lateral slew uses the nominal rate. Requests for additional braking or
+acceleration past zero along the push also use the nominal rate.
 `position_control.max_offset_enabled` defaults to `true`. Set it to `false`
 to disable only the offset-distance check in both position following and
 capture; set it back to `true` to restore `max_offset_m` without changing its value.

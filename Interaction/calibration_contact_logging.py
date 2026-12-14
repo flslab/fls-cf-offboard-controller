@@ -10,6 +10,7 @@ import json
 import logging
 from pathlib import Path
 
+from Interaction.calibration_attitude_response import ATTITUDE_COMMAND_FIELDS, ATTITUDE_COMMAND_GROUPS
 from Interaction.config import ATT_DES
 from Interaction.wrench_model_calibration import DEFAULT_CALIBRATION_PATH
 
@@ -45,8 +46,8 @@ def calibration_log_vars(selected):
     """Add one 24-byte IMU block; retain existing control-consumed groups."""
     result = deepcopy(selected)
     result['FORCE_IMU'] = deepcopy(FORCE_IMU)
-    fields = {key for group in result.values() for key in group}
-    if not {'controller.roll', 'controller.pitch'}.issubset(fields):
+    if not any(set(ATTITUDE_COMMAND_FIELDS).issubset(result.get(name, {}))
+               for name in ATTITUDE_COMMAND_GROUPS):
         result['ATT_DES'] = deepcopy(ATT_DES)
     for name in _STATE_GROUPS & result.keys():
         result[name]['log_period_ms'] = 10

@@ -1,0 +1,30 @@
+# LB12 only. Launch via swarm_manifest.yaml with --interaction.
+# One +Y push. The FC estimates hand speed and controls roll during contact.
+name: fc_kid_active_lb12
+drones:
+  lb12:
+    target: [0.6, -0.8, 1.0, 0.0]  # fixed x, y, z (m) and yaw (deg)
+    waypoints: []
+    delta_t: 15.0  # seconds including return to hold, allowed range 2 to 15
+    iterations: 1
+    params:
+      linear: false
+      relative: false
+Interaction:
+  action: translation
+  config:
+    behavior: fc_kid_active
+    sensing: false
+    record_potentiometer: false
+    fc_kid:
+      # These must match bolt-fckid-26121401. Both default to the values below.
+      target_mass_g: 356
+      # Body-frame CoM to IMU, meters. The FC corrects rotation once, before KID.
+      imu_from_com_m: [0.00331, 0.00509, -0.02272]
+boundary_limits:
+  x_min: -1.5
+  x_max: 3
+  y_min: -1.5
+  y_max: 1.5
+  z_min: 0.3
+  z_max: 1.5

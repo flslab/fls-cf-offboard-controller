@@ -17,6 +17,8 @@ from Interaction.model_based_braking import _second_order_transition
 
 ATTITUDE_RESPONSE_SCHEMA_VERSION = 1
 ATTITUDE_ACCELERATION_SCHEMA_VERSION = 1
+ATTITUDE_COMMAND_GROUPS = ("ATT_DES", "ATT_RATE_CTL", "POSITION_HANDOFF")
+ATTITUDE_COMMAND_FIELDS = ("controller.roll", "controller.pitch")
 
 
 def _sample_clock(rows):
@@ -220,27 +222,29 @@ def identify_attitude_response_from_log_records(records, *, attitude_source="ord
         raise ValueError("plain XYZ calibration excitation is incomplete") from error
     if attitude_source not in ("ordinary", "post_release15"):
         raise ValueError("unknown attitude response measurement source")
-    desired_group = ("ATT_DES" if any(r.get("group") == "ATT_DES" for r in records)
-                     else "ATT_RATE_CTL")
     actual_group = "P_REL_ATT" if attitude_source == "post_release15" else "VEL_ORI"
     if attitude_source == "ordinary" and not any(
             r.get("type") == "state" and r.get("group") == "VEL_ORI"
             for r in records):
         actual_group = "FIRMWARE_KIN"
-    desired_rows = [
-        record["data"] for record in records
+    excitation_states = [
+        (record.get("group"), record["data"]) for record in records
         if record.get("type") == "state"
-        and record.get("group") == desired_group
         and start <= float(record.get("data", {}).get("time", -math.inf)) <= end
     ]
-    attitude_rows = [
-        record["data"] for record in records
-        if record.get("type") == "state"
-        and record.get("group") == actual_group
-        and start <= float(record.get("data", {}).get("time", -math.inf)) <= end
-    ]
-    if len(desired_rows) < 100 or len(attitude_rows) < 100:
-        raise ValueError("plain calibration is missing command/" + actual_group + " attitude")
+    for desired_group in ATTITUDE_COMMAND_GROUPS:
+        desired_rows = [
+            row for group, row in excitation_states if group == desired_group
+            and all(field in row for field in ATTITUDE_COMMAND_FIELDS)
+        ]
+        if len(desired_rows) >= 100:
+            break
+    else:
+        raise ValueError("plain calibration is missing paired roll/pitch commands ("
+                         + ", ".join(ATTITUDE_COMMAND_GROUPS) + ")")
+    attitude_rows = [row for group, row in excitation_states if group == actual_group]
+    if len(attitude_rows) < 100:
+        raise ValueError("plain calibration is missing " + actual_group + " attitude")
 
     desired_time, desired_clock = _sample_clock(desired_rows)
     actual_time, actual_clock = _sample_clock(attitude_rows)
