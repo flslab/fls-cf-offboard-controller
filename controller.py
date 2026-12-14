@@ -2182,7 +2182,7 @@ class Controller:
                 selected = add_capture_logs(selected, self.mission, self.cf, self.args)
                 if getattr(self, '_fc_kid_active', False):
                     from Interaction import fc_kid_active
-                    selected = {**selected, fc_kid_active.GROUP: fc_kid_active.log_block()}
+                    selected = fc_kid_active.mission_logs(self.cf, selected)
                 self.log_manager.init_cf_logger(
                     self.cf, selected,
                     self.args.cf_log_period,

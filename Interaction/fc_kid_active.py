@@ -10,6 +10,22 @@ LOG = logging.getLogger(__name__)
 NAME = 'fc_kid_active_lb12'
 GROUP = 'FC_KID'
 TAG = 'bolt-fckid-26121401'
+DIAG_TAG = 'bolt-fckid-26121403'
+CAP_TAG = 'bolt-fckid-26121404'
+ROLL_TAG = 'bolt-fckid-26121405'
+ADM_TAG = 'bolt-fcadm-26121406'
+ADM_FIELDS = {'virtA', 'virtV', 'posErr', 'boundary'}
+IMAGE_TAGS = {5: ADM_TAG, 1: TAG, 2: DIAG_TAG, 3: CAP_TAG, 4: ROLL_TAG}
+MIX_GROUP = 'FC_KID_MIX'
+MIX_FIELDS = dict(mixFault='uint8_t', mixMotor='uint8_t', faultUs='uint32_t',
+                  pidRoll='int16_t', **{f'base{i}': 'int32_t' for i in range(1, 5)})
+CAP_SETTINGS = {'fcKid.capN': 1.26, 'fcKid.maxV': 1.50, 'fcKid.maxRate': 30.0}
+DIAG_GROUP = 'FC_KID_DIAG'
+STOP_REASONS = {
+    1: 'IMU sample', 2: 'IMU timing', 3: 'axis orientation', 4: 'control authority',
+    5: 'motor mixer', 6: 'warmup noise', 7: 'timeout', 8: 'force residual > 0.85 N',
+    9: 'CoM speed > 0.60 m/s', 10: 'angular speed > 8 rad/s', 11: 'roll torque limit'}
+FOLLOW_REASONS = {1: 'predicted unloading', 2: 'low load', 3: '200 ms tracking limit'}
 MODE = 'fcKid.mode'
 BEHAVIOR = 'fc_kid_active'
 # The calibrated arm is compiled into this FC image. The Pi only checks it.
@@ -29,8 +45,10 @@ def requested(mission):
             or set(mission.get('drones', {})) != {'lb12'}):
         raise ValueError('Use the standalone LB12 FC KID mission without Pi push rendering')
     settings = cfg.get('fc_kid', {})
-    if not isinstance(settings, dict) or set(settings) - {'target_mass_g', 'imu_from_com_m'}:
+    if not isinstance(settings, dict) or set(settings) - {'target_mass_g', 'imu_from_com_m', 'controller'}:
         raise ValueError('Unknown FC KID configuration')
+    if settings.get('controller', 'tracking') not in ('tracking', 'admittance'):
+        raise ValueError('Unknown FC KID controller')
     if settings.get('target_mass_g', MASS_G) != MASS_G:
         raise ValueError('LB12 FC KID firmware requires a 356 g target')
     if settings.get('imu_from_com_m', list(IMU_FROM_COM_M)) != list(IMU_FROM_COM_M):
@@ -47,13 +65,53 @@ def requested(mission):
     return True
 
 
-def log_block():
+def log_block(admittance=False):
     # 4 flag bytes + 5 floats + uint16 = 26 bytes, one USB log packet.
     fields = {k: ('uint8_t', '1') for k in ('phase', 'reason', 'active', 'handValid')}
     fields.update(forceN=('float', 'N'), targetN=('float', 'N'), handV=('float', 'm/s'),
                   predV=('float', 'm/s'), torqueNm=('float', 'Nm'), clips=('uint16_t', 'count'))
+    if admittance:
+        for name in ('handValid', 'handV', 'predV', 'targetN'):
+            del fields[name]
+        fields.update(boundary=('uint8_t', '1'), virtV=('float', 'm/s'),
+                      virtA=('float', 'm/s^2'), posErr=('float', 'm'))
     return {'log_period_ms': 2, **{'fcKid.'+k: {'type': t, 'unit': u, 'data': []}
                                    for k, (t, u) in fields.items()}}
+
+
+def diagnostic_block():
+    fields = {'comV': 'm/s', 'padV': 'm/s', 'residualN': 'N', 'rateSq': 'rad^2/s^2',
+              'threshold': 'N', 'followWhy': '1', 'phase': '1', 'reason': '1'}
+    return {'log_period_ms': 2, **{
+        'fcKid.'+k: {'type': 'uint8_t' if unit == '1' else 'float', 'unit': unit, 'data': []}
+        for k, unit in fields.items()}}
+
+
+def log_blocks(cf):
+    blocks = {GROUP: log_block(ADM_FIELDS <= cf.log.toc.toc.get("fcKid", {}).keys())}
+    if 'comV' in cf.log.toc.toc.get('fcKid', {}):
+        blocks[DIAG_GROUP] = diagnostic_block()
+    toc = cf.log.toc.toc.get('fcKid', {})
+    if DIAG_GROUP in blocks and set(MIX_FIELDS).union({'prep', 'returns'}) <= toc.keys():
+        for key in ('prep', 'returns'):
+            blocks[DIAG_GROUP]['fcKid.'+key] = {'type': 'uint8_t', 'unit': '1', 'data': []}
+        # Latched across mode=0 so the landing stream can capture the fault.
+        blocks[MIX_GROUP] = {'log_period_ms': 50, **{
+            'fcKid.'+k: {'type': t, 'unit': 'us' if k == 'faultUs' else 'count', 'data': []}
+            for k, t in MIX_FIELDS.items()}}
+    return blocks
+
+
+def mission_logs(cf, selected):
+    blocks = log_blocks(cf)
+    result = {**selected, **blocks}
+    if DIAG_GROUP in blocks:
+        # Reserve USB throughput for both 500 Hz streams. Keep pose, velocity,
+        # rates and motor logs unchanged. Never modify shared mission defaults.
+        for name in ('POS_VEL_CTL', 'ATT_RATE_CTL'):
+            if name in selected:
+                result[name] = {**selected[name], 'log_period_ms': 50}
+    return result
 
 
 def firmware_tag(cf):
@@ -97,21 +155,40 @@ def check_launch(controller):
 
 
 def verify_board(cf):
-    if firmware_tag(cf) != TAG:
-        raise RuntimeError('Expected the active-capable LB12 firmware '+TAG)
+    tag = firmware_tag(cf)
+    version = next((v for v, name in IMAGE_TAGS.items() if name == tag), None)
+    blocks = log_blocks(cf)
+    if (version is None or (version >= 2) != (DIAG_GROUP in blocks)
+            or (version >= 4) != (MIX_GROUP in blocks)
+            or (version == 5) != ('fcKid.virtV' in blocks[GROUP])):
+        raise RuntimeError('Unexpected LB12 firmware or telemetry layout: '+str(tag))
     return confirm_firmware_mode_parameters(cf.param, expected={
         'cpu.id0': 1704004, 'cpu.id1': 825577738, 'cpu.id2': 892548407,
-        'system.selftestPassed': 1, 'fcKid.version': 1, MODE: 0,
-        'fcKid.gateN': .025, 'pushRender.pwmEnabled': 0, 'colAv.enable': 0})
+        'system.selftestPassed': 1, 'fcKid.version': version, MODE: 0,
+        'fcKid.gateN': .025, 'pushRender.pwmEnabled': 0, 'colAv.enable': 0,
+        **(CAP_SETTINGS if version >= 3 else {})})
 
 
 def preflight(controller):
+    controller._fc_kid_preflight_passed = False
     check_launch(controller)
-    verify_board(controller.cf)
+    board = verify_board(controller.cf)
+    controller._fc_kid_version = board['fcKid.version']
+    settings = controller.mission['Interaction']['config'].get('fc_kid', {})
+    adm = settings.get('controller') == 'admittance'
+    if adm != (controller._fc_kid_version == 5):
+        raise RuntimeError('FC KID controller mismatch: admittance requires '+ADM_TAG+
+                           ' and its dedicated YAML')
+    controller._fc_kid_v2 = controller._fc_kid_version >= 2
+    if controller._fc_kid_v2:
+        fresh(controller.log_manager, DIAG_GROUP)
+    if controller._fc_kid_version >= 4:
+        fresh(controller.log_manager, MIX_GROUP)
     status = fresh(controller.log_manager, GROUP)
     if any(status['fcKid.'+key] != 0 for key in ('phase', 'reason', 'active')):
         raise RuntimeError('FC KID must start idle')
-    LOG.info('LB12 FC KID verified: %s, %d g, CoM to IMU (m) %s', TAG, MASS_G, IMU_FROM_COM_M)
+    LOG.info('LB12 FC KID verified: %s, %d g, CoM to IMU (m) %s',
+             IMAGE_TAGS[controller._fc_kid_version], MASS_G, IMU_FROM_COM_M)
     controller._fc_kid_preflight_passed = True
 
 
@@ -136,6 +213,7 @@ def run_hold(controller, target, seconds):
     start = time.monotonic()
     stable_since = enabled_at = done_at = last = None
     previous = 0
+    follow_logged = False
     try:
         while True:
             controller._safe_sleep(0)
@@ -152,7 +230,24 @@ def run_hold(controller, target, seconds):
                     LOG.info('FC KID ready for one +Y push')
                 previous = phase
             if phase not in (0, 1, 2, 3, 4) or status['fcKid.reason'] != 0:
-                raise RuntimeError('FC KID stopped, reason='+str(status['fcKid.reason']))
+                code = status['fcKid.reason']
+                detail = STOP_REASONS.get(code, 'unknown')
+                if controller._fc_kid_version >= 3:
+                    detail = {8: 'unexpected reserved code', 9: 'CoM speed > 1.50 m/s',
+                              10: 'angular speed > 30 rad/s'}.get(code, detail)
+                if code == 3 and not controller._fc_kid_v2:
+                    detail = 'v1 shared limit, specific cause unavailable'
+                raise RuntimeError(f'FC KID stopped, reason={code} ({detail})')
+            if phase == 2:
+                follow_logged = False
+            if controller._fc_kid_v2 and phase == 3 and not follow_logged:
+                diag = fresh(logs, DIAG_GROUP)
+                why = diag['fcKid.followWhy']
+                if why in FOLLOW_REASONS:
+                    LOG.info('FC KID follow: %s, CoM speed %.3f m/s',
+                             ('low load after prediction' if controller._fc_kid_version == 4
+                              and why == 1 else FOLLOW_REASONS[why]), diag['fcKid.comV'])
+                    follow_logged = True
             if enabled_at is None:
                 if phase or status['fcKid.active']:
                     raise RuntimeError('Unexpected FC KID state before enable')

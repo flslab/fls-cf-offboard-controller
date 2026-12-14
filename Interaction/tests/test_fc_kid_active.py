@@ -34,7 +34,8 @@ class HoldTest(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
         verify = patch.object(kid, 'verify_board')
-        verify.start()
+        self.verify = verify
+        verify.start().return_value = {'fcKid.version': 1}
         self.addCleanup(verify.stop)
 
     def sleep(self, seconds):
@@ -152,6 +153,118 @@ class HoldTest(unittest.TestCase):
     def test_abort_in_active_mode_turns_off(self):
         self.phase = lambda dt: 5
         with self.assertRaisesRegex(RuntimeError, 'reason=4'):
+            self.hold()
+        self.assertEqual(self.writes, ['2', '0'])
+
+    def test_diagnostic_toc_and_image_must_match(self):
+        self.verify.stop()
+        cf = NS(log=NS(toc=NS(toc={'fcKid': {}})), param=Mock())
+        self.assertEqual(set(kid.log_blocks(cf)), {kid.GROUP})
+        cf.log.toc.toc['fcKid']['comV'] = object()
+        diag = kid.log_blocks(cf)[kid.DIAG_GROUP]
+        self.assertLessEqual(sum(4 if v['type'] == 'float' else 1
+                                 for k,v in diag.items() if k != 'log_period_ms'), 26)
+        self.assertIn('fcKid.followWhy', diag)
+        with patch.object(kid, 'firmware_tag', return_value=kid.TAG), self.assertRaises(RuntimeError):
+            kid.verify_board(cf)
+        with patch.object(kid, 'firmware_tag', return_value=kid.DIAG_TAG), \
+                patch.object(kid, 'confirm_firmware_mode_parameters') as check:
+            kid.verify_board(cf)
+            self.assertEqual(check.call_args.kwargs['expected']['fcKid.version'], 2)
+
+    def test_reserve_usb_bandwidth_only_for_diagnostic_image(self):
+        cf = NS(log=NS(toc=NS(toc={'fcKid': {}})))
+        groups = {name: {'log_period_ms': 10} for name in ('POS_VEL_CTL', 'ATT_RATE_CTL', 'VEL_ORI')}
+        old = kid.mission_logs(cf, groups)
+        cf.log.toc.toc['fcKid']['comV'] = object()
+        new = kid.mission_logs(cf, groups)
+        for name in ('POS_VEL_CTL', 'ATT_RATE_CTL'):
+            self.assertEqual(groups[name]['log_period_ms'], 10)
+            self.assertEqual(old[name]['log_period_ms'], 10)
+            self.assertEqual(new[name]['log_period_ms'], 50)
+        self.assertEqual(new['VEL_ORI']['log_period_ms'], 10)
+        self.assertEqual(new[kid.GROUP]['log_period_ms'], 2)
+        self.assertEqual(new[kid.DIAG_GROUP]['log_period_ms'], 2)
+
+    def test_force_cap_image_requires_the_new_thresholds(self):
+        self.verify.stop()
+        cf = NS(log=NS(toc=NS(toc={'fcKid': {'comV': object()}})), param=Mock())
+        with patch.object(kid, 'firmware_tag', return_value=kid.CAP_TAG), \
+                patch.object(kid, 'confirm_firmware_mode_parameters') as check:
+            kid.verify_board(cf)
+            expected = check.call_args.kwargs['expected']
+            self.assertEqual(expected['fcKid.version'], 3)
+            self.assertEqual(expected['fcKid.capN'], 1.26)
+            self.assertEqual(expected['fcKid.maxV'], 1.5)
+            self.assertEqual(expected['fcKid.maxRate'], 30.)
+            self.assertEqual(expected['fcKid.mode'], 0)
+
+    def test_admittance_requires_matching_firmware_and_yaml(self):
+        kid.verify_board.return_value = {'fcKid.version': 5}
+        with self.assertRaisesRegex(RuntimeError, 'controller mismatch'):
+            kid.preflight(self.c)
+        path = Path(kid.__file__).parent / 'examples' / 'fc_admittance_lb12.yaml'
+        self.c.mission = resolve_mission_profiles(yaml.safe_load(path.read_text()))
+        self.c.missions = [self.c.mission]
+        kid.verify_board.return_value = {'fcKid.version': 3}
+        with self.assertRaisesRegex(RuntimeError, 'controller mismatch'):
+            kid.preflight(self.c)
+        self.assertFalse(self.c._fc_kid_preflight_passed)
+        kid.verify_board.return_value = {'fcKid.version': 5}
+        with patch.object(kid, 'fresh', return_value={'fcKid.phase':0,'fcKid.reason':0,'fcKid.active':0}):
+            kid.preflight(self.c)
+        self.assertTrue(self.c._fc_kid_preflight_passed)
+        self.c.mission['Interaction']['config']['fc_kid']['controller']='typo'
+        with self.assertRaises(ValueError):
+            kid.requested(self.c.mission)
+
+    def test_admittance_log_schema(self):
+        self.verify.stop()
+        fields = dict.fromkeys(['comV','prep','returns',*kid.MIX_FIELDS,*kid.ADM_FIELDS])
+        cf = NS(log=NS(toc=NS(toc={'fcKid': fields})), param=Mock())
+        with patch.object(kid,'firmware_tag',return_value=kid.ADM_TAG), patch.object(
+                kid,'confirm_firmware_mode_parameters') as check:
+            kid.verify_board(cf)
+            self.assertEqual(check.call_args.kwargs['expected']['fcKid.version'],5)
+            log = kid.log_blocks(cf)[kid.GROUP]
+            self.assertNotIn('fcKid.targetN',log)
+            self.assertIn('fcKid.virtV',log)
+            self.assertEqual(sum({'float':4,'uint8_t':1,'uint16_t':2}[v['type']]
+                                 for k,v in log.items() if k!='log_period_ms'),26)
+            del fields['virtV']
+            with self.assertRaises(RuntimeError):
+                kid.verify_board(cf)
+
+    def test_roll_image_checks_snapshot_layout(self):
+        self.verify.stop()
+        fields = dict.fromkeys(['comV', 'prep', 'returns', *kid.MIX_FIELDS])
+        cf = NS(log=NS(toc=NS(toc={'fcKid': fields})), param=Mock())
+        with patch.object(kid, 'firmware_tag', return_value=kid.ROLL_TAG), \
+                patch.object(kid, 'confirm_firmware_mode_parameters') as check:
+            kid.verify_board(cf)
+            expected = check.call_args.kwargs['expected']
+            self.assertEqual(expected['fcKid.version'], 4)
+            self.assertEqual(expected['fcKid.capN'], 1.26)
+            sizes = dict(uint8_t=1, uint16_t=2, float=4, uint32_t=4, int32_t=4, int16_t=2)
+            for block in kid.log_blocks(cf).values():
+                self.assertLessEqual(sum(sizes[v['type']] for k,v in block.items()
+                                         if k != 'log_period_ms'), 26)
+            del fields['base1']
+            with self.assertRaises(RuntimeError):
+                kid.verify_board(cf)
+
+    def test_speed_abort_is_distinct_from_hand_velocity(self):
+        self.phase = lambda dt: 5
+        def packets(group):
+            if group == kid.DIAG_GROUP:
+                return {'fcKid.comV': .601, 'fcKid.followWhy': 0}
+            data = HoldTest.get_latest_group_log_data(self, group)
+            if data.get('fcKid.phase') == 5:
+                data['fcKid.reason'] = 9
+            return data
+        with patch.object(kid, 'verify_board', return_value={'fcKid.version': 2}), \
+                patch.object(self, 'get_latest_group_log_data', side_effect=packets), \
+                self.assertRaisesRegex(RuntimeError, 'reason=9 .*CoM speed'):
             self.hold()
         self.assertEqual(self.writes, ['2', '0'])
 
