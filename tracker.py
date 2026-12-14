@@ -6,6 +6,7 @@ from enum import IntEnum
 import math
 import mmap
 import os
+import logging
 import struct
 from threading import Condition, Event, Lock
 import time
@@ -14,6 +15,8 @@ from cflib.crazyflie.log import LogConfig
 
 from yaw_error import YawCorrectionConfig, YawCorrectionGate
 
+
+logger = logging.getLogger(__name__)
 
 # Re-export for existing tracker callers. The logger uses the same implementation.
 from fc_clock import CrazyflieLogClockMapper
@@ -101,6 +104,16 @@ class MyGridRequest(IntEnum):
     OFF = 2
 
 
+# States in which the localizer supplies the EKF position.
+TRACKING_STATES = frozenset((
+    LocalizerState.TAKEOFF_TRACKING,
+    LocalizerState.HYPERGRID_ACQUIRE,
+    LocalizerState.HYPERGRID_TRACKING,
+    LocalizerState.LANDING_ACQUIRE,
+    LocalizerState.LANDING_TRACKING,
+))
+
+
 @dataclass(frozen=True)
 class LocalizerOutput:
     pose_sequence: int
@@ -148,6 +161,8 @@ class Tracker:
     CONTROLLER = struct.Struct("<IIiiB7xII32x")
     ATTITUDE = struct.Struct("<IIIB3xd4fII16x")
     LOCALIZER = struct.Struct("<IIQd3f4f4fIH4B2xii3fB3xII16x")
+    # Localizer output older than this while tracking means it stopped.
+    STALE_OUTPUT_S = 0.5
 
     def __init__(self, controller, shm_name="/fls_localizer_v3", timeout=5.0,
                  yaw_correction=None, log_manager=None, forward_to_fc=True):
@@ -162,6 +177,12 @@ class Tracker:
         self._landing_tile = (0, 0)
         self._latest = None
         self._sent_pose_sequence = 0
+        # Set once when position tracking is lost after it was established.
+        # The controller lands in place on it; it is never cleared.
+        self.tracking_lost = Event()
+        self.tracking_lost_reason = None
+        self._tracking_engaged = False
+        self._last_fresh_output_s = None
         self._yaw_correction_gate = YawCorrectionGate(
             YawCorrectionConfig.from_mapping(yaw_correction)
         )
@@ -296,8 +317,11 @@ class Tracker:
             # tick was publishable (for example during mapper warmup or on a
             # duplicate tick).  Keep acknowledgements and pose forwarding live.
             output = self._read_localizer()
+            now = time.monotonic()
             if output is None or not self._is_fresh(output):
+                self._watch_stale_output(now)
                 return
+            self._watch_tracking(output, now)
 
             with self._changed:
                 self._latest = output
@@ -333,6 +357,39 @@ class Tracker:
                 self.controller._set_marker_grid_mode(output.mygrid_request)
             if yaw_correction is not None and getattr(self, "_forward_to_fc", True):
                 self.controller._send_yaw_error(yaw_correction)
+
+    def _watch_tracking(self, output, now):
+        """Detect LOST/FAULT after the localizer started supplying positions.
+
+        Armed by the first tracking state and disarmed by request_landing(),
+        whose own sequence owns the descent. Recording-only runs (Vicon
+        flies) never arm it.
+        """
+        self._last_fresh_output_s = now
+        if (not getattr(self, "_forward_to_fc", True)
+                or getattr(self, "tracking_lost", None) is None):
+            return
+        if output.state in TRACKING_STATES:
+            if not getattr(self, "_landing_requested", False):
+                self._tracking_engaged = True
+        elif (getattr(self, "_tracking_engaged", False)
+              and output.state in (LocalizerState.LOST, LocalizerState.FAULT)):
+            self._declare_tracking_lost(f"localizer state {output.state.name}")
+
+    def _watch_stale_output(self, now):
+        last = getattr(self, "_last_fresh_output_s", None)
+        if (getattr(self, "_tracking_engaged", False) and last is not None
+                and now - last > self.STALE_OUTPUT_S):
+            self._declare_tracking_lost(
+                f"localizer output stale for {now - last:.2f}s")
+
+    def _declare_tracking_lost(self, reason):
+        if self.tracking_lost.is_set():
+            return
+        self.tracking_lost_reason = reason
+        self._tracking_engaged = False
+        self.tracking_lost.set()
+        logger.error("Localizer tracking lost: %s", reason)
 
     def _clear_attitude_history(self):
         """Invalidate interpolation samples from an older clock alignment."""
@@ -441,6 +498,8 @@ class Tracker:
         with self._lock:
             self._landing_tile = tuple(tile)
             self._landing_requested = True
+            # The landing sequence owns the vehicle from here on.
+            self._tracking_engaged = False
 
     def close(self):
         with self._callback_lock:
