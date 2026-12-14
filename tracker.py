@@ -6,6 +6,7 @@ from enum import IntEnum
 import math
 import mmap
 import os
+import logging
 import struct
 from threading import Condition, Event, Lock
 import time
@@ -14,6 +15,8 @@ from cflib.crazyflie.log import LogConfig
 
 from yaw_error import YawCorrectionConfig, YawCorrectionGate
 
+
+logger = logging.getLogger(__name__)
 
 # Re-export for existing tracker callers. The logger uses the same implementation.
 from fc_clock import CrazyflieLogClockMapper
@@ -101,6 +104,16 @@ class MyGridRequest(IntEnum):
     OFF = 2
 
 
+# States in which the localizer supplies the EKF position.
+TRACKING_STATES = frozenset((
+    LocalizerState.TAKEOFF_TRACKING,
+    LocalizerState.HYPERGRID_ACQUIRE,
+    LocalizerState.HYPERGRID_TRACKING,
+    LocalizerState.LANDING_ACQUIRE,
+    LocalizerState.LANDING_TRACKING,
+))
+
+
 @dataclass(frozen=True)
 class LocalizerOutput:
     pose_sequence: int
@@ -148,6 +161,16 @@ class Tracker:
     CONTROLLER = struct.Struct("<IIiiB7xII32x")
     ATTITUDE = struct.Struct("<IIIB3xd4fII16x")
     LOCALIZER = struct.Struct("<IIQd3f4f4fIH4B2xii3fB3xII16x")
+    # The longest outage the localizer can recover from. While no pose is
+    # accepted, pipeline.cpp predictedCameraPosition() extrapolates the last
+    # pose for at most 0.30 s and then freezes. Re-associating the unlabelled
+    # HyperGrid needs that prior within 0.45 cell (70 mm at 155 mm spacing),
+    # so a later "recovery" can snap to a neighbouring cell. lb8 flights:
+    # recovery 0.29 s after the last pose matched Vicon within 1 mm; after
+    # 0.39 s and 1.12 s it was off by 1.08 m and 135 mm. The localizer
+    # declares LOST at 0.258 s (31 frames at 120 fps), so this leaves it the
+    # remaining ~40 ms to recover.
+    LOCALIZER_RECOVERY_HORIZON_S = 0.30
 
     def __init__(self, controller, shm_name="/fls_localizer_v3", timeout=5.0,
                  yaw_correction=None, log_manager=None, forward_to_fc=True):
@@ -162,6 +185,14 @@ class Tracker:
         self._landing_tile = (0, 0)
         self._latest = None
         self._sent_pose_sequence = 0
+        # Set once when position tracking is lost after it was established.
+        # The controller lands in place on it; it is never cleared.
+        self.tracking_lost = Event()
+        self.tracking_lost_reason = None
+        self._tracking_engaged = False
+        self._last_valid_pose_s = None
+        self._last_frame_id = None
+        self._last_frame_s = None
         self._yaw_correction_gate = YawCorrectionGate(
             YawCorrectionConfig.from_mapping(yaw_correction)
         )
@@ -296,6 +327,11 @@ class Tracker:
             # tick was publishable (for example during mapper warmup or on a
             # duplicate tick).  Keep acknowledgements and pose forwarding live.
             output = self._read_localizer()
+            now = time.monotonic()
+            if output is not None:
+                self._watch_tracking(output, now)
+            else:
+                self._watch_frames(now)
             if output is None or not self._is_fresh(output):
                 return
 
@@ -311,8 +347,12 @@ class Tracker:
                     output.initial_pose_generation != 0
                     and output.initial_pose_generation == self._ack_generation
                 )
+                lost = getattr(self, "tracking_lost", None)
                 send_position = (
                     getattr(self, "_forward_to_fc", True)
+                    # Past the recovery horizon a re-acquired pose may be
+                    # a whole lattice cell off; never feed it to the EKF.
+                    and not (lost is not None and lost.is_set())
                     and acknowledged and output.pose_valid
                     and output.pose_sequence != self._sent_pose_sequence
                     and all(math.isfinite(value) for value in output.position)
@@ -333,6 +373,56 @@ class Tracker:
                 self.controller._set_marker_grid_mode(output.mygrid_request)
             if yaw_correction is not None and getattr(self, "_forward_to_fc", True):
                 self.controller._send_yaw_error(yaw_correction)
+
+    def _watch_tracking(self, output, now):
+        """Declare tracking lost once the localizer can no longer recover.
+
+        Armed by the first tracking state and disarmed by request_landing(),
+        whose own sequence owns the descent. Recording-only runs (Vicon
+        flies) never arm it. Pose age uses the localizer's own frame
+        timestamps, so processing latency does not shorten the horizon.
+        """
+        if (not getattr(self, "_forward_to_fc", True)
+                or getattr(self, "tracking_lost", None) is None):
+            return
+        frame_id = getattr(output, "frame_id", None)
+        if frame_id != getattr(self, "_last_frame_id", None):
+            self._last_frame_id = frame_id
+            self._last_frame_s = now
+        if output.pose_valid:
+            self._last_valid_pose_s = output.timestamp
+        if (output.state in TRACKING_STATES
+                and not getattr(self, "_landing_requested", False)):
+            self._tracking_engaged = True
+        if not getattr(self, "_tracking_engaged", False):
+            return
+        if output.state == LocalizerState.FAULT:
+            self._declare_tracking_lost("localizer state FAULT")
+            return
+        last_pose = getattr(self, "_last_valid_pose_s", None)
+        if (last_pose is not None
+                and output.timestamp - last_pose > self.LOCALIZER_RECOVERY_HORIZON_S):
+            self._declare_tracking_lost(
+                f"no valid pose for {output.timestamp - last_pose:.3f}s "
+                f"(localizer state {output.state.name})")
+            return
+        self._watch_frames(now)
+
+    def _watch_frames(self, now):
+        """A localizer that publishes no new frame cannot recover either."""
+        last_frame = getattr(self, "_last_frame_s", None)
+        if (getattr(self, "_tracking_engaged", False) and last_frame is not None
+                and now - last_frame > self.LOCALIZER_RECOVERY_HORIZON_S):
+            self._declare_tracking_lost(
+                f"localizer published no frame for {now - last_frame:.3f}s")
+
+    def _declare_tracking_lost(self, reason):
+        if self.tracking_lost.is_set():
+            return
+        self.tracking_lost_reason = reason
+        self._tracking_engaged = False
+        self.tracking_lost.set()
+        logger.error("Localizer tracking lost: %s", reason)
 
     def _clear_attitude_history(self):
         """Invalidate interpolation samples from an older clock alignment."""
@@ -441,6 +531,8 @@ class Tracker:
         with self._lock:
             self._landing_tile = tuple(tile)
             self._landing_requested = True
+            # The landing sequence owns the vehicle from here on.
+            self._tracking_engaged = False
 
     def close(self):
         with self._callback_lock:

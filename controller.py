@@ -82,6 +82,16 @@ class EmergencyStopException(Exception):
     pass
 
 
+class TrackingLostException(Exception):
+    """The high-rate localizer lost position tracking during flight."""
+
+
+def localizer_tracking_lost(controller):
+    """True once the attached Tracker declared position tracking lost."""
+    lost = getattr(getattr(controller, 'tracker', None), 'tracking_lost', None)
+    return callable(getattr(lost, 'is_set', None)) and lost.is_set() is True
+
+
 def create_trajectory_from_file(file_path, takeoff_altitude):
     waypoints = []
     with open(file_path, "r") as f:
@@ -1883,12 +1893,28 @@ class Controller:
                 takeoff_speed = 0.5
             dt = self.args.takeoff_altitude / takeoff_speed
             height = 0.1 if self.args.vicon or self.use_flowdeck else 0.02
+            # Inline (not localizer_tracking_lost) so land() stays
+            # self-contained; `is True` rejects mock trackers.
+            lost_event = getattr(getattr(self, 'tracker', None), 'tracking_lost', None)
+            tracking_lost = (callable(getattr(lost_event, 'is_set', None))
+                             and lost_event.is_set() is True)
             if (getattr(self, "tracker", None)
-                    and not getattr(self.args, "save_tracker", False)):
+                    and not getattr(self.args, "save_tracker", False)
+                    and not tracking_lost):
                 self._land_with_localizer(commander, height, takeoff_speed)
                 self.flying = False
                 self._send_landing_confirmation(voltage)
                 return
+            if tracking_lost:
+                # No position source: descend where the EKF last placed the
+                # vehicle. Returning to the takeoff spot would dead-reckon
+                # across the room on IMU drift.
+                logger.warning('Localizer tracking lost; landing in place at '
+                               'the current estimate (%s, %s, %s)',
+                               current_x, current_y, current_z)
+                if isinstance(current_z, (int, float)) and math.isfinite(current_z):
+                    dt = max(1.0, (current_z - height) / takeoff_speed)
+            # Other stop reasons use an acknowledged return-to-takeoff plan.
             # Disable further automatic release plans before handing ownership back.
             if getattr(self, 'firmware_auto_brake_enabled', False):
                 self.cf.param.set_value('hlCommander.pRelAuto', '0')
@@ -1897,7 +1923,7 @@ class Controller:
             try:
                 # A guarded waypoint abort must descend without another horizontal leg.
                 if (getattr(self, '_guarded_waypoint', None) is None
-                        and self.init_coord is not None
+                        and not tracking_lost and self.init_coord is not None
                         and all(v is not None and math.isfinite(v)
                                 for v in (current_x, current_y, current_z))):
                     initial_x, initial_y, _ = self.init_coord
@@ -4025,12 +4051,29 @@ class Controller:
 
         self.ll_commander.send_notify_setpoint_stop()
 
-    def _safe_sleep_standalone(self, seconds):
-        is_battery_critical = self.battery_critical.wait(timeout=seconds)
+    def _raise_if_tracking_lost(self):
+        """Abort the mission into stop() -> land(), which lands in place."""
+        if not localizer_tracking_lost(self):
+            return
+        reason = getattr(self.tracker, 'tracking_lost_reason', None)
+        if self.log_manager is not None:
+            self.log_manager.add_log_entry("events", {
+                "time": time.time(), "name": "tracking_lost", "reason": reason})
+        self._prepare_for_emergency_landing()
+        raise TrackingLostException(f"Localizer tracking lost: {reason}")
 
-        if is_battery_critical:
-            self._prepare_for_emergency_landing()
-            raise LowBatteryException(f"Battery Critical: {self.voltage:.2f}V")
+    def _safe_sleep_standalone(self, seconds):
+        # Wake every 20 ms so a lost localizer is acted on promptly; the
+        # battery event still interrupts the wait immediately.
+        deadline = time.monotonic() + seconds
+        while True:
+            self._raise_if_tracking_lost()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self.battery_critical.wait(timeout=min(remaining, 0.02)):
+                self._prepare_for_emergency_landing()
+                raise LowBatteryException(f"Battery Critical: {self.voltage:.2f}V")
 
     def _prepare_for_emergency_landing(self):
         """Mark the request and show red without changing control ownership.
@@ -4058,12 +4101,15 @@ class Controller:
 
     def _safe_sleep_orchestrated(self, duration):
         end_time = time.time() + duration
-        poll_interval_ms = 1000
+        # With the localizer flying the drone, poll fast enough to land
+        # promptly when it loses tracking.
+        poll_interval_ms = 20 if getattr(self, 'tracker', None) else 1000
 
         while True:
             if self.battery_critical.is_set():
                 self._prepare_for_emergency_landing()
                 raise LowBatteryException(f"Battery Critical: {self.voltage:.2f}V")
+            self._raise_if_tracking_lost()
 
             # If duration is 0, remaining_seconds will be 0 or slightly negative.
             # use max(0, ...) to ensure poll(0), which is a non-blocking check.
@@ -4844,4 +4890,6 @@ if __name__ == '__main__':
         except LowBatteryException as e:
             logger.error(e)
         except EmergencyStopException as e:
+            logger.error(e)
+        except TrackingLostException as e:
             logger.error(e)
