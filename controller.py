@@ -1381,6 +1381,10 @@ class Controller:
             raise Exception(f"No mission found for drone {self.args.drone_id}")
         else:
             self.mission = self.missions[0]
+            from Interaction import fc_kid_active
+            self._fc_kid_active = any(fc_kid_active.requested(m) for m in self.missions)
+            if self._fc_kid_active:
+                fc_kid_active.check_launch(self)
             if (getattr(self.args, 'interaction', False) and not getattr(self.args, 'ground_test', False)
                     and self.mission['drones'][self.args.drone_id].get('interaction') == 'pusher'):
                 from Interaction.guarded_waypoint import GuardedWaypoint
@@ -2176,6 +2180,9 @@ class Controller:
                 )
                 from Interaction.estimator_hover_live import add_capture_logs
                 selected = add_capture_logs(selected, self.mission, self.cf, self.args)
+                if getattr(self, '_fc_kid_active', False):
+                    from Interaction import fc_kid_active
+                    selected = {**selected, fc_kid_active.GROUP: fc_kid_active.log_block()}
                 self.log_manager.init_cf_logger(
                     self.cf, selected,
                     self.args.cf_log_period,
@@ -2637,6 +2644,9 @@ class Controller:
         if self.args.ground_test or self.args.skip_arm:
             return
 
+        if getattr(self, '_fc_kid_active', False):
+            from Interaction.fc_kid_active import preflight
+            preflight(self)
         self.verify_firmware_pid_reset_ready()
         self.verify_contact_attitude_final_prearm_ready()
         position_pid = getattr(self, '_offboard_position_pid', None)
@@ -3227,6 +3237,9 @@ class Controller:
             if waypoint is not None:
                 waypoint.run(self.hl_commander.go_to, self._safe_sleep, self.args.init_yaw,
                              self.log_manager.add_log_entry, self.push_socket.send_json)
+            elif getattr(self, '_fc_kid_active', False):
+                logger.info('LB12 FC KID: holding a fixed position for a single contact.')
+                self.run_multiple_orchestrated_missions()
             elif self.mission.get('Interaction', {}).get('config', {}).get('behavior') == 'prev':
                 logger.info('Prev behavior: running SFL position hold without interaction detection.')
                 self.run_multiple_orchestrated_missions()
@@ -3333,6 +3346,7 @@ class Controller:
         except Exception as e:
             logging.error(f"Interaction Error: {e}\n")
             if (getattr(self, 'firmware_auto_brake_enabled', False) or
+                    getattr(self, '_fc_kid_active', False) or
                     getattr(self, '_guarded_waypoint', None) is not None or
                     (self.mission or {}).get('Interaction', {}).get('config', {}).get('behavior') in ('level_coast', 'prev') or
                     getattr(self.args, 'contact_attitude_run', None) is not None):
@@ -3575,7 +3589,10 @@ class Controller:
         elif led_color is not None:
             self.led.show_single_color(led_color)
 
-        if follow:
+        if getattr(self, '_fc_kid_active', False):
+            from Interaction.fc_kid_active import run_hold
+            run_hold(self, (x, y, z, yaw), delta_t)
+        elif follow:
             leader_id = follow['id']
             leader_drone = self._get_drone_by_id(leader_id)
             if leader_drone:
