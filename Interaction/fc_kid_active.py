@@ -1,6 +1,7 @@
 """LB12 only. Ordinary hover commands and a single opt-in to the FC observer/controller."""
 import logging
 import math
+import struct
 import time
 from threading import Event
 
@@ -14,8 +15,15 @@ DIAG_TAG = 'bolt-fckid-26121403'
 CAP_TAG = 'bolt-fckid-26121404'
 ROLL_TAG = 'bolt-fckid-26121405'
 ADM_TAG = 'bolt-fcadm-26121406'
+ACTIVE_BRAKE_TAG = 'bolt-fckid-26121407'
+YIELD_TAG = 'bolt-fcyld-26121502'
+YIELD_VERSION = 7
+YIELD_CONTROLLER = 'yield_admittance'
+YIELD_MASSES = (340, 85)
+MASS_PARAM = 'fcKid.massG'
+YIELD_PARAM = 'fcKid.yieldAtN'
 ADM_FIELDS = {'virtA', 'virtV', 'posErr', 'boundary'}
-IMAGE_TAGS = {5: ADM_TAG, 1: TAG, 2: DIAG_TAG, 3: CAP_TAG, 4: ROLL_TAG}
+IMAGE_TAGS = {YIELD_VERSION: YIELD_TAG, 5: ADM_TAG, 1: TAG, 2: DIAG_TAG, 3: CAP_TAG, 4: ROLL_TAG}
 MIX_GROUP = 'FC_KID_MIX'
 MIX_FIELDS = dict(mixFault='uint8_t', mixMotor='uint8_t', faultUs='uint32_t',
                   pidRoll='int16_t', **{f'base{i}': 'int32_t' for i in range(1, 5)})
@@ -24,13 +32,32 @@ DIAG_GROUP = 'FC_KID_DIAG'
 STOP_REASONS = {
     1: 'IMU sample', 2: 'IMU timing', 3: 'axis orientation', 4: 'control authority',
     5: 'motor mixer', 6: 'warmup noise', 7: 'timeout', 8: 'force residual > 0.85 N',
-    9: 'CoM speed > 0.60 m/s', 10: 'angular speed > 8 rad/s', 11: 'roll torque limit'}
+    9: 'CoM speed > 0.60 m/s', 10: 'angular speed > 8 rad/s', 11: 'roll torque limit',
+    12: 'virtual mass missing, invalid or changed during control',
+    13: 'KID yield threshold missing, invalid or changed during control'}
 FOLLOW_REASONS = {1: 'predicted unloading', 2: 'low load', 3: '200 ms tracking limit'}
 MODE = 'fcKid.mode'
 BEHAVIOR = 'fc_kid_active'
 # The calibrated arm is compiled into this FC image. The Pi only checks it.
 IMU_FROM_COM_M = (0.00331, 0.00509, -0.02272)
 MASS_G = 356
+
+
+def _fc_float(value):
+    """Round to the same binary32 representation as PARAM_FLOAT on the FC."""
+    return struct.unpack('<f', struct.pack('<f', float(value)))[0]
+
+
+def _yield_force(settings):
+    value = settings.get('yield_threshold_n')
+    if type(value) in (int, float):
+        try:
+            force = _fc_float(value)
+            if math.isfinite(force) and force > 0:
+                return force
+        except (OverflowError, struct.error):
+            pass
+    raise ValueError('yield_threshold_n must be a positive finite number in newtons')
 
 
 def requested(mission):
@@ -45,11 +72,19 @@ def requested(mission):
             or set(mission.get('drones', {})) != {'lb12'}):
         raise ValueError('Use the standalone LB12 FC KID mission without Pi push rendering')
     settings = cfg.get('fc_kid', {})
-    if not isinstance(settings, dict) or set(settings) - {'target_mass_g', 'imu_from_com_m', 'controller'}:
+    if not isinstance(settings, dict) or set(settings) - {
+            'target_mass_g', 'imu_from_com_m', 'controller', 'yield_threshold_n'}:
         raise ValueError('Unknown FC KID configuration')
-    if settings.get('controller', 'tracking') not in ('tracking', 'admittance'):
+    if settings.get('controller', 'tracking') not in ('tracking', 'admittance', YIELD_CONTROLLER):
         raise ValueError('Unknown FC KID controller')
-    if settings.get('target_mass_g', MASS_G) != MASS_G:
+    if settings.get('controller') == YIELD_CONTROLLER:
+        mass = settings.get('target_mass_g')
+        if type(mass) is not int or mass not in YIELD_MASSES:
+            raise ValueError('LB12 yield_admittance requires target_mass_g of 340 or 85')
+        _yield_force(settings)
+    elif 'yield_threshold_n' in settings:
+        raise ValueError('yield_threshold_n requires yield_admittance')
+    elif settings.get('target_mass_g', MASS_G) != MASS_G:
         raise ValueError('LB12 FC KID firmware requires a 356 g target')
     if settings.get('imu_from_com_m', list(IMU_FROM_COM_M)) != list(IMU_FROM_COM_M):
         raise ValueError('LB12 FC KID firmware always applies the calibrated IMU offset')
@@ -88,17 +123,37 @@ def diagnostic_block():
 
 
 def log_blocks(cf):
-    blocks = {GROUP: log_block(ADM_FIELDS <= cf.log.toc.toc.get("fcKid", {}).keys())}
-    if 'comV' in cf.log.toc.toc.get('fcKid', {}):
-        blocks[DIAG_GROUP] = diagnostic_block()
     toc = cf.log.toc.toc.get('fcKid', {})
-    if DIAG_GROUP in blocks and set(MIX_FIELDS).union({'prep', 'returns'}) <= toc.keys():
-        for key in ('prep', 'returns'):
-            blocks[DIAG_GROUP]['fcKid.'+key] = {'type': 'uint8_t', 'unit': '1', 'data': []}
+    gated = 'yieldN' in toc
+    blocks = {GROUP: log_block(not gated and ADM_FIELDS <= toc.keys())}
+    if 'comV' in toc:
+        blocks[DIAG_GROUP] = diagnostic_block()
+    if gated:
+        # Keep the latch and delay in the same 26-byte fast packet.
+        # A zero delay can mean the FC yielded on the detection sample.
+        fast = blocks[GROUP]
+        fast['fcKid.yieldN'] = fast.pop('fcKid.targetN')
+        fast['fcKid.cmdV'] = fast.pop('fcKid.predV')
+        diag = blocks[DIAG_GROUP] = diagnostic_block()
+        diag['fcKid.handValid'] = fast.pop('fcKid.handValid')
+        fast['fcKid.yielded'] = {'type': 'uint8_t', 'unit': '1', 'data': []}
+        diag['fcKid.clips'] = fast.pop('fcKid.clips')
+        fast['fcKid.yieldMs'] = {'type': 'uint16_t', 'unit': 'ms', 'data': []}
+    if gated or (DIAG_GROUP in blocks and set(MIX_FIELDS).union({'prep', 'returns'}) <= toc.keys()):
+        if not gated:
+            for key in ('prep', 'returns'):
+                blocks[DIAG_GROUP]['fcKid.'+key] = {'type': 'uint8_t', 'unit': '1', 'data': []}
         # Latched across mode=0 so the landing stream can capture the fault.
         blocks[MIX_GROUP] = {'log_period_ms': 50, **{
             'fcKid.'+k: {'type': t, 'unit': 'us' if k == 'faultUs' else 'count', 'data': []}
             for k, t in MIX_FIELDS.items()}}
+    if gated:
+        blocks[MIX_GROUP][MASS_PARAM] = {'type': 'uint16_t', 'unit': 'g', 'data': []}
+        required = {k.split('.')[1] for block in blocks.values() for k in block if k.startswith('fcKid.')}
+        if required - toc.keys() or {'brakeOn', 'virtV', 'predV'} & toc.keys():
+            raise RuntimeError('Incomplete or mixed FC KID yield telemetry layout')
+    if DIAG_GROUP in blocks and 'brakeOn' in toc:
+        blocks[DIAG_GROUP]['fcKid.brakeOn'] = {'type': 'uint8_t', 'unit': '1', 'data': []}
     return blocks
 
 
@@ -156,17 +211,21 @@ def check_launch(controller):
 
 def verify_board(cf):
     tag = firmware_tag(cf)
-    version = next((v for v, name in IMAGE_TAGS.items() if name == tag), None)
+    version = 4 if tag == ACTIVE_BRAKE_TAG else next(
+        (v for v, name in IMAGE_TAGS.items() if name == tag), None)
     blocks = log_blocks(cf)
     if (version is None or (version >= 2) != (DIAG_GROUP in blocks)
             or (version >= 4) != (MIX_GROUP in blocks)
-            or (version == 5) != ('fcKid.virtV' in blocks[GROUP])):
+            or (version == 5) != ('fcKid.virtV' in blocks[GROUP])
+            or (version == YIELD_VERSION) != ('fcKid.yieldN' in blocks[GROUP])
+            or (tag == ACTIVE_BRAKE_TAG) != ('fcKid.brakeOn' in blocks.get(DIAG_GROUP, {}))):
         raise RuntimeError('Unexpected LB12 firmware or telemetry layout: '+str(tag))
-    return confirm_firmware_mode_parameters(cf.param, expected={
+    board = confirm_firmware_mode_parameters(cf.param, expected={
         'cpu.id0': 1704004, 'cpu.id1': 825577738, 'cpu.id2': 892548407,
         'system.selftestPassed': 1, 'fcKid.version': version, MODE: 0,
         'fcKid.gateN': .025, 'pushRender.pwmEnabled': 0, 'colAv.enable': 0,
         **(CAP_SETTINGS if version >= 3 else {})})
+    return {**board, 'image_tag': tag}
 
 
 def preflight(controller):
@@ -175,10 +234,10 @@ def preflight(controller):
     board = verify_board(controller.cf)
     controller._fc_kid_version = board['fcKid.version']
     settings = controller.mission['Interaction']['config'].get('fc_kid', {})
-    adm = settings.get('controller') == 'admittance'
-    if adm != (controller._fc_kid_version == 5):
-        raise RuntimeError('FC KID controller mismatch: admittance requires '+ADM_TAG+
-                           ' and its dedicated YAML')
+    expected = {5: 'admittance', YIELD_VERSION: YIELD_CONTROLLER}.get(
+        controller._fc_kid_version, 'tracking')
+    if settings.get('controller', 'tracking') != expected:
+        raise RuntimeError(f'FC KID controller mismatch: firmware requires {expected} YAML')
     controller._fc_kid_v2 = controller._fc_kid_version >= 2
     if controller._fc_kid_v2:
         fresh(controller.log_manager, DIAG_GROUP)
@@ -187,8 +246,22 @@ def preflight(controller):
     status = fresh(controller.log_manager, GROUP)
     if any(status['fcKid.'+key] != 0 for key in ('phase', 'reason', 'active')):
         raise RuntimeError('FC KID must start idle')
+    mass = settings.get('target_mass_g', MASS_G)
+    if controller._fc_kid_version == YIELD_VERSION:
+        # Only write on a verified, idle LB12. The FC owns the comparison.
+        param = controller.cf.param
+        threshold = _yield_force(settings)
+        param.set_value(MASS_PARAM, str(mass))
+        param.set_value(YIELD_PARAM, str(settings['yield_threshold_n']))
+        board_settings = confirm_firmware_mode_parameters(
+            param, expected={MASS_PARAM: mass, YIELD_PARAM: threshold, MODE: 0})
+        if _fc_float(board_settings[YIELD_PARAM]) != threshold:
+            raise RuntimeError('FC KID yield threshold readback mismatch')
+        controller._fc_kid_mass = mass
+        controller._fc_kid_yield_n = threshold
+        LOG.info('FC KID yield threshold verified at %.6g N', threshold)
     LOG.info('LB12 FC KID verified: %s, %d g, CoM to IMU (m) %s',
-             IMAGE_TAGS[controller._fc_kid_version], MASS_G, IMU_FROM_COM_M)
+             board.get('image_tag', IMAGE_TAGS[controller._fc_kid_version]), mass, IMU_FROM_COM_M)
     controller._fc_kid_preflight_passed = True
 
 
@@ -210,10 +283,18 @@ def run_hold(controller, target, seconds):
     if not (len(target) == 4 and all(map(math.isfinite, target)) and 2.0 <= seconds <= 15.0):
         raise ValueError('Invalid LB12 hold')
     logs, param = controller.log_manager, controller.cf.param
+    gated = controller._fc_kid_version == YIELD_VERSION
+    if gated:
+        settings = controller.mission['Interaction']['config']['fc_kid']
+        if (settings.get('controller') != YIELD_CONTROLLER
+                or settings.get('target_mass_g') != controller._fc_kid_mass
+                or _yield_force(settings) != controller._fc_kid_yield_n):
+            raise RuntimeError('FC KID mission changed after preflight')
     start = time.monotonic()
     stable_since = enabled_at = done_at = last = None
     previous = 0
     follow_logged = False
+    yield_logged = False
     try:
         while True:
             controller._safe_sleep(0)
@@ -224,6 +305,10 @@ def run_hold(controller, target, seconds):
             controller.ll_commander.send_position_setpoint(*target)
             status = fresh(logs, GROUP)
             phase = status['fcKid.phase']
+            if gated and int(param.get_value(MASS_PARAM)) != controller._fc_kid_mass:
+                raise RuntimeError('FC KID mass changed after preflight')
+            if gated and _fc_float(param.get_value(YIELD_PARAM)) != controller._fc_kid_yield_n:
+                raise RuntimeError('FC KID yield threshold changed after preflight')
             if phase != previous:
                 LOG.info('FC KID phase=%s reason=%s', phase, status['fcKid.reason'])
                 if phase == 1:
@@ -240,12 +325,21 @@ def run_hold(controller, target, seconds):
                 raise RuntimeError(f'FC KID stopped, reason={code} ({detail})')
             if phase == 2:
                 follow_logged = False
+            if gated and not yield_logged and status['fcKid.yielded']:
+                LOG.info('FC KID yielded at %d ms after detection (%d g, %.6g N threshold)',
+                         status['fcKid.yieldMs'], controller._fc_kid_mass, controller._fc_kid_yield_n)
+                yield_logged = True
+            if gated and phase == 4 and not yield_logged:
+                LOG.info('FC KID completed without reaching %.6g N during tracking',
+                         controller._fc_kid_yield_n)
+                yield_logged = True
             if controller._fc_kid_v2 and phase == 3 and not follow_logged:
                 diag = fresh(logs, DIAG_GROUP)
                 why = diag['fcKid.followWhy']
                 if why in FOLLOW_REASONS:
                     LOG.info('FC KID follow: %s, CoM speed %.3f m/s',
-                             ('low load after prediction' if controller._fc_kid_version == 4
+                             ('410 ms tracking limit' if gated and why == 3 else
+                              'low load after prediction' if controller._fc_kid_version == 4
                               and why == 1 else FOLLOW_REASONS[why]), diag['fcKid.comV'])
                     follow_logged = True
             if enabled_at is None:

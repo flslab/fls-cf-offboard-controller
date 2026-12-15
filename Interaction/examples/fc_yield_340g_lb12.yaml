@@ -1,0 +1,32 @@
+# LB12 only. Launch via swarm_manifest.yaml with --interaction.
+# One +Y push. Force-gated admittance on bolt-fcyld-26121502.
+name: fc_yield_340g_lb12
+drones:
+  lb12:
+    target: [0.8, -0.8, 1.0, 0.0]  # fixed x, y, z (m) and yaw (deg)
+    waypoints: []
+    delta_t: 15.0  # seconds including return to hold, allowed range 2 to 15
+    iterations: 1
+    params:
+      linear: false
+      relative: false
+Interaction:
+  action: translation
+  config:
+    behavior: fc_kid_active
+    sensing: false
+    record_potentiometer: false
+    fc_kid:
+      controller: yield_admittance
+      target_mass_g: 340  # 170 g assembly, 23 mm below CoM, no hand twist
+      # FC yields on the first confirmed +Y KID force >= this value (N).
+      yield_threshold_n: 0.356  # 0.356 kg x 1 m/s^2, independent of target_mass_g
+      # Body-frame CoM to IMU, meters. The FC corrects rotation once, before KID.
+      imu_from_com_m: [0.00331, 0.00509, -0.02272]
+boundary_limits:
+  x_min: -1.5
+  x_max: 3
+  y_min: -1.5
+  y_max: 1.5
+  z_min: 0.3
+  z_max: 1.5
