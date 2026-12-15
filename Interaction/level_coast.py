@@ -921,15 +921,15 @@ def run_level_coast(owner, config):
                 curve_hold_position=curve_hold)
             if admittance is not None and changed:
                 if previous == 'contact':
-                    # Confirm FC roll authority is released before any coast command.
+                    # Confirm FC horizontal authority is released before any coast command.
                     admittance.release()
                     admittance_contact = False
                 elif cycle.phase == 'contact':
-                    admittance_contact = admittance.accepts_direction(
+                    admittance_contact = admittance.select_direction(
                         cycle.interaction_direction_xy, float(state['attitude_rpy'][2]))
                     if not admittance_contact:
                         owner._log_event('Level Coast Admittance Skipped', {
-                            'reason': 'outside_body_positive_y',
+                            'reason': 'outside_body_positive_y' if admittance.push_param == 'fcKid.push' else 'invalid_push_direction',
                             'interaction_direction_xy': cycle.stop_status(state['velocity'])[
                                 'interaction_direction_xy'],
                         })

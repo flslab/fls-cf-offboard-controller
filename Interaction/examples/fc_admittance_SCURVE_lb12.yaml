@@ -82,6 +82,8 @@ Interaction:
           tail_s: 1.2
       force_estimator: specific_force  # specific_force: raw IMU; momentum: original model.
       specific_force:
+        # LB12 body-frame vector from the center of mass to the IMU, in meters.
+        imu_from_com_m: [0.00331, 0.00509, -0.02272]
         window_s: 0.08
       impulse_estimator:
         window_s: 0.08  # Pin the legacy window while continuing to load saved XYZ calibration.

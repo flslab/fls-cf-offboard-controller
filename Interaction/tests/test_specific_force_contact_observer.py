@@ -23,6 +23,27 @@ def test_rotating_offset_compensation_does_not_report_contact():
         r=o.update(acc,[0,0,0,1],9.81,t,gyro)
     assert r.ready and np.linalg.norm(r.external_force)<1e-10
 
+def test_lb12_translation_compensates_rotation_and_retains_contact_force():
+    from pathlib import Path
+    import yaml
+    from Interaction.fc_kid_active import IMU_FROM_COM_M
+    from Interaction.mission_profiles import resolve_mission_profiles
+    from Interaction.onboard_wrench_interaction_pipeline import OnboardMomentumWrenchPipeline
+
+    path = Path(__file__).resolve().parents[1] / 'examples' / 'fc_admittance_SCURVE_lb12.yaml'
+    cfg = resolve_mission_profiles(yaml.safe_load(path.read_text()))['Interaction']['config']
+    observer = OnboardMomentumWrenchPipeline(cfg['wrench_interaction']).specific_force_observer
+    np.testing.assert_allclose(observer.offset, IMU_FROM_COM_M)
+    for i, t in enumerate((0., .01, .03, .04)):
+        omega = np.array([12*t, -25*t, 1.])
+        alpha = np.array([12., -25., 0.]) if i else np.zeros(3)
+        rotation = np.cross(alpha, IMU_FROM_COM_M) + np.cross(omega, np.cross(omega, IMU_FROM_COM_M))
+        applied = np.array([.22, -.16, 0.]) if i >= 2 else np.zeros(3)
+        sample = rotation + [0., 0., 9.81] + applied / observer.mass
+        result = observer.update(sample, [0, 0, 0, 1], 9.81, t, omega)
+        assert result.ready
+        np.testing.assert_allclose(result.external_force, applied, atol=1e-10)
+
 def test_gap_resets_history_and_duplicate_is_rejected():
     o=SpecificForceContactObserver(.17)
     for t in np.arange(0,.2,.01):o.update([1,0,9.81],[0,0,0,1],9.81,t)

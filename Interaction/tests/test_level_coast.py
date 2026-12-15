@@ -329,6 +329,17 @@ class LevelCoastStateTests(unittest.TestCase):
 
 
 class LevelCoastLoopTests(unittest.TestCase):
+    def test_xy_admittance_changes_axis_after_release(self):
+        control, _, _, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            grace_start='release', grace_time=.03, scurve_completion_s=.30,
+            force_direction_fn=lambda t: [-1., 0., 0.] if t < .20 else [0., -1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16 or .26 <= t < .34)
+        self.assertEqual([event for _, event in control.admittance_stages],
+                         ['standby', 'begin', 'release', 'begin', 'release', 'close'])
+        self.assertEqual(control.admittance_codes, [18001, 27001])
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+
     def test_admittance_releases_roll_before_scurve_and_accepts_another_push(self):
         control, _, phases, _ = self.run_scenario(
             'model', command_mode='admittance', coast_command_mode='scurve',
@@ -1248,12 +1259,17 @@ class LevelCoastLoopTests(unittest.TestCase):
                     raise RuntimeError('release not confirmed')
                 admittance.push = push
             admittance.standby = lambda: admittance_event('standby', False)
-            admittance.begin = lambda: admittance_event('begin', True)
+            control.admittance_codes = []
+            def begin_admittance():
+                control.admittance_codes.append(admittance.axis_code)
+                admittance_event('begin', True)
+            admittance.begin = begin_admittance
             admittance.release = lambda: admittance_event('release', False)
             admittance.close = lambda: admittance_event('close', False)
             admittance.sample = lambda: {'fcKid.phase': 2 if admittance.push else 1}
-            admittance.accepts_direction = lambda direction, yaw: (
-                TranslationAdmittance.accepts_direction(admittance, direction, yaw))
+            admittance.push_param = 'fcKid.pushXY'
+            admittance.select_direction = lambda direction, yaw: (
+                TranslationAdmittance.select_direction(admittance, direction, yaw))
             control.cf._translation_admittance = admittance
         mass_telemetry = nullcontext()
         if push_mass_kg is not None:
