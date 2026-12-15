@@ -20,7 +20,8 @@ PRESET_YIELD_TAG = 'bolt-fcyld-26121502'
 PRESET_YIELD_VERSION = 7
 YIELD_TAG = 'bolt-fcyld-26121503'
 YIELD_VERSION = 8
-TRANSLATION_TAG = 'bolt-fcyld-26121504'
+TRANSLATION_TAG = 'bolt-fcyld-26121505'
+TRANSLATION_PREVIOUS_TAG = 'bolt-fcyld-26121504'
 TRANSLATION_VERSION = 9
 YIELD_VERSIONS = {PRESET_YIELD_VERSION, YIELD_VERSION, TRANSLATION_VERSION}
 YIELD_CONTROLLER = 'yield_admittance'
@@ -229,8 +230,12 @@ def check_launch(controller):
 
 def verify_board(cf):
     tag = firmware_tag(cf)
-    version = 4 if tag == ACTIVE_BRAKE_TAG else next(
-        (v for v, name in IMAGE_TAGS.items() if name == tag), None)
+    if tag == ACTIVE_BRAKE_TAG:
+        version = 4
+    elif tag == TRANSLATION_PREVIOUS_TAG:
+        version = TRANSLATION_VERSION
+    else:
+        version = next((v for v, name in IMAGE_TAGS.items() if name == tag), None)
     blocks = log_blocks(cf)
     if (version is None or (version >= 2) != (DIAG_GROUP in blocks)
             or (version >= 4) != (MIX_GROUP in blocks)
