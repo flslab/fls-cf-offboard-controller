@@ -1,4 +1,4 @@
-"""Offline tests for the LB12 force-gated controller and its two mission files."""
+"""Offline tests for the LB12 force-gated controller and its mission files."""
 from pathlib import Path
 from types import SimpleNamespace as NS
 import io
@@ -24,7 +24,7 @@ class YieldTest(unittest.TestCase):
         self.delay_ms = 88
         self.callbacks = {}
         self.board = {'cpu.id0': 1704004, 'cpu.id1': 825577738, 'cpu.id2': 892548407,
-                      'system.selftestPassed': 1, 'fcKid.version': 7, 'fcKid.gateN': .025,
+                      'system.selftestPassed': 1, 'fcKid.version': kid.YIELD_VERSION, 'fcKid.gateN': .025,
                       'pushRender.pwmEnabled': 0, 'colAv.enable': 0, **kid.CAP_SETTINGS}
         fields = ('phase reason active forceN yieldN handV cmdV torqueNm clips yielded '
                   'comV padV residualN rateSq threshold phase reason handValid yieldMs '
@@ -91,8 +91,8 @@ class YieldTest(unittest.TestCase):
     def target(self):
         return tuple(self.c.mission['drones']['lb12']['target'])
 
-    def test_both_modes_send_only_fixed_position_and_reset(self):
-        for mass in (340,85):
+    def test_missions_send_only_fixed_position_and_reset(self):
+        for mass in (340, 85, 356):
             with self.subTest(mass=mass):
                 self.select(mass)
                 self.enabled = None
@@ -124,7 +124,7 @@ class YieldTest(unittest.TestCase):
 
     def test_invalid_or_missing_mass(self):
         settings = self.c.mission['Interaction']['config']['fc_kid']
-        for value in (None, 178, 356, 170, 0, True, '85', 85.5):
+        for value in (None, -1, 0, 65536, True, '85', 85.5):
             settings['target_mass_g'] = value
             with self.assertRaises(ValueError):
                 kid.preflight(self.c)
@@ -132,6 +132,17 @@ class YieldTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             kid.preflight(self.c)
         self.assertFalse(self.writes)
+
+    def test_preset_firmware_rejects_other_masses_before_writing(self):
+        self.board['fcKid.version'] = kid.PRESET_YIELD_VERSION
+        self.select(356)
+        with patch.object(kid, 'firmware_tag', return_value=kid.PRESET_YIELD_TAG):
+            with self.assertRaisesRegex(ValueError, 'update the FC firmware'):
+                kid.preflight(self.c)
+            self.assertFalse(self.writes)
+            self.select(340)
+            kid.preflight(self.c)
+        self.assertEqual(self.writes, [(kid.MASS_PARAM, '340'), (kid.YIELD_PARAM, '0.356')])
 
     def test_old_yaml_new_firmware(self):
         self.c.mission['Interaction']['config']['fc_kid'] = {'controller':'admittance'}
@@ -168,7 +179,7 @@ class YieldTest(unittest.TestCase):
 
     def test_failed_readback_blocks_arm(self):
         with patch.object(kid, 'confirm_firmware_mode_parameters',
-                          side_effect=[{'fcKid.version': 7}, RuntimeError('no fresh reply')]) as read:
+                          side_effect=[{'fcKid.version': kid.YIELD_VERSION}, RuntimeError('no fresh reply')]) as read:
             with self.assertRaisesRegex(RuntimeError, 'no fresh reply'):
                 kid.preflight(self.c)
             setting = self.c.mission['Interaction']['config']['fc_kid']['yield_threshold_n']
@@ -204,7 +215,7 @@ class YieldTest(unittest.TestCase):
         settings = self.c.mission['Interaction']['config']['fc_kid']
         settings['yield_threshold_n'] = .356
         with patch.object(kid, 'confirm_firmware_mode_parameters',
-                          side_effect=[{'fcKid.version': 7},{kid.YIELD_PARAM:.3561}]):
+                          side_effect=[{'fcKid.version': kid.YIELD_VERSION},{kid.YIELD_PARAM:.3561}]):
             with self.assertRaisesRegex(RuntimeError, 'readback mismatch'):
                 kid.preflight(self.c)
         self.assertFalse(self.c._fc_kid_preflight_passed)
@@ -247,9 +258,9 @@ class YieldTest(unittest.TestCase):
             kid.run_hold(self.c, self.target(), 15.)
         self.assertEqual(self.writes[-1],(kid.MODE,'0'))
 
-    def test_download_routes_both_to_fc_only(self):
+    def test_download_routes_missions_to_fc_only(self):
         from controller import Controller
-        for mass in (340,85):
+        for mass in (340, 85, 356):
             self.select(mass)
             owner = Controller.__new__(Controller)
             owner.args = self.c.args

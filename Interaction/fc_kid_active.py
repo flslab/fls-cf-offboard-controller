@@ -16,14 +16,18 @@ CAP_TAG = 'bolt-fckid-26121404'
 ROLL_TAG = 'bolt-fckid-26121405'
 ADM_TAG = 'bolt-fcadm-26121406'
 ACTIVE_BRAKE_TAG = 'bolt-fckid-26121407'
-YIELD_TAG = 'bolt-fcyld-26121502'
-YIELD_VERSION = 7
+PRESET_YIELD_TAG = 'bolt-fcyld-26121502'
+PRESET_YIELD_VERSION = 7
+YIELD_TAG = 'bolt-fcyld-26121503'
+YIELD_VERSION = 8
+YIELD_VERSIONS = {PRESET_YIELD_VERSION, YIELD_VERSION}
 YIELD_CONTROLLER = 'yield_admittance'
-YIELD_MASSES = (340, 85)
+PRESET_YIELD_MASSES = (340, 85)
 MASS_PARAM = 'fcKid.massG'
 YIELD_PARAM = 'fcKid.yieldAtN'
 ADM_FIELDS = {'virtA', 'virtV', 'posErr', 'boundary'}
-IMAGE_TAGS = {YIELD_VERSION: YIELD_TAG, 5: ADM_TAG, 1: TAG, 2: DIAG_TAG, 3: CAP_TAG, 4: ROLL_TAG}
+IMAGE_TAGS = {YIELD_VERSION: YIELD_TAG, PRESET_YIELD_VERSION: PRESET_YIELD_TAG,
+              5: ADM_TAG, 1: TAG, 2: DIAG_TAG, 3: CAP_TAG, 4: ROLL_TAG}
 MIX_GROUP = 'FC_KID_MIX'
 MIX_FIELDS = dict(mixFault='uint8_t', mixMotor='uint8_t', faultUs='uint32_t',
                   pidRoll='int16_t', **{f'base{i}': 'int32_t' for i in range(1, 5)})
@@ -79,8 +83,8 @@ def requested(mission):
         raise ValueError('Unknown FC KID controller')
     if settings.get('controller') == YIELD_CONTROLLER:
         mass = settings.get('target_mass_g')
-        if type(mass) is not int or mass not in YIELD_MASSES:
-            raise ValueError('LB12 yield_admittance requires target_mass_g of 340 or 85')
+        if type(mass) is not int or not 1 <= mass <= 65535:
+            raise ValueError('LB12 yield_admittance requires target_mass_g in 1–65535 whole grams')
         _yield_force(settings)
     elif 'yield_threshold_n' in settings:
         raise ValueError('yield_threshold_n requires yield_admittance')
@@ -217,7 +221,7 @@ def verify_board(cf):
     if (version is None or (version >= 2) != (DIAG_GROUP in blocks)
             or (version >= 4) != (MIX_GROUP in blocks)
             or (version == 5) != ('fcKid.virtV' in blocks[GROUP])
-            or (version == YIELD_VERSION) != ('fcKid.yieldN' in blocks[GROUP])
+            or (version in YIELD_VERSIONS) != ('fcKid.yieldN' in blocks[GROUP])
             or (tag == ACTIVE_BRAKE_TAG) != ('fcKid.brakeOn' in blocks.get(DIAG_GROUP, {}))):
         raise RuntimeError('Unexpected LB12 firmware or telemetry layout: '+str(tag))
     board = confirm_firmware_mode_parameters(cf.param, expected={
@@ -234,8 +238,9 @@ def preflight(controller):
     board = verify_board(controller.cf)
     controller._fc_kid_version = board['fcKid.version']
     settings = controller.mission['Interaction']['config'].get('fc_kid', {})
-    expected = {5: 'admittance', YIELD_VERSION: YIELD_CONTROLLER}.get(
-        controller._fc_kid_version, 'tracking')
+    version = controller._fc_kid_version
+    expected = (YIELD_CONTROLLER if version in YIELD_VERSIONS else
+                'admittance' if version == 5 else 'tracking')
     if settings.get('controller', 'tracking') != expected:
         raise RuntimeError(f'FC KID controller mismatch: firmware requires {expected} YAML')
     controller._fc_kid_v2 = controller._fc_kid_version >= 2
@@ -247,7 +252,9 @@ def preflight(controller):
     if any(status['fcKid.'+key] != 0 for key in ('phase', 'reason', 'active')):
         raise RuntimeError('FC KID must start idle')
     mass = settings.get('target_mass_g', MASS_G)
-    if controller._fc_kid_version == YIELD_VERSION:
+    if version in YIELD_VERSIONS:
+        if version == PRESET_YIELD_VERSION and mass not in PRESET_YIELD_MASSES:
+            raise ValueError('This LB12 firmware requires target_mass_g of 340 or 85; update the FC firmware')
         # Only write on a verified, idle LB12. The FC owns the comparison.
         param = controller.cf.param
         threshold = _yield_force(settings)
@@ -283,7 +290,7 @@ def run_hold(controller, target, seconds):
     if not (len(target) == 4 and all(map(math.isfinite, target)) and 2.0 <= seconds <= 15.0):
         raise ValueError('Invalid LB12 hold')
     logs, param = controller.log_manager, controller.cf.param
-    gated = controller._fc_kid_version == YIELD_VERSION
+    gated = controller._fc_kid_version in YIELD_VERSIONS
     if gated:
         settings = controller.mission['Interaction']['config']['fc_kid']
         if (settings.get('controller') != YIELD_CONTROLLER
