@@ -33,12 +33,11 @@ def check_launch(owner):
 
 
 def mission_logs(cf, selected):
-    # The existing Pi detector keeps its IMU and position logging rates.
-    # Use one additional block for authority flags and the firmware force trace.
+    # Use the 2 ms FC KID block for the force trace and yield timing.
     fast = kid.log_blocks(cf)[kid.GROUP]
     if 'fcKid.yielded' not in fast:
         raise RuntimeError('translation admittance requires FC KID yield telemetry')
-    return {**selected, kid.GROUP: {**fast, 'log_period_ms': 10}}
+    return {**selected, kid.GROUP: fast}
 
 
 class TranslationAdmittance:
