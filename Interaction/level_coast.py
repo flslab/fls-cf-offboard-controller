@@ -28,6 +28,7 @@ from Interaction.push_force_rendering import (
     configuration as push_force_configuration, send as send_push_force,
 )
 from Interaction.direct_pwm_replay import configuration as pwm_replay_configuration, send as send_pwm_replay
+from Interaction.translation_admittance import configuration as admittance_configuration
 
 # Historical name: delay before the selected contact/coast command policy.
 # Keep the fixed position hold during this interval; 0.0 switches immediately.
@@ -49,9 +50,11 @@ def resolve_command_modes(options):
     """Share phase selection and validation with grounded PID preparation."""
     contact = options.get('command_mode', 'orientation')
     modes = {'command_mode': contact,
-             'coast_command_mode': options.get('coast_command_mode', contact)}
+             'coast_command_mode': options.get(
+                 'coast_command_mode', 'position' if contact == 'admittance' else contact)}
     for name, value in modes.items():
-        choices = ('orientation', 'position', 'scurve') if name == 'coast_command_mode' else ('orientation', 'position')
+        choices = (('orientation', 'position', 'scurve') if name == 'coast_command_mode'
+                   else ('orientation', 'position', 'admittance'))
         if value not in choices:
             raise ValueError(f'level_coast.{name} must be one of {choices}')
     return modes
@@ -62,6 +65,7 @@ def validate_level_coast(config, *, sensor_available):
     options = dict(config.get('level_coast') or {})
     specific_force_requested({'Interaction': {'config': config}})
     options.update(resolve_command_modes(options))
+    admittance_configuration(config)
     if 'push_force_rendering' in options:
         options['push_force_rendering'] = push_force_configuration(options)
     if options.get('direct_pwm_replay') is not None:
@@ -406,6 +410,13 @@ def run_level_coast(owner, config):
     )
     options = validate_level_coast(
         config, sensor_available=getattr(owner, 'force_sensor', None) is not None)
+    admittance = None
+    if options['command_mode'] == 'admittance':
+        admittance = getattr(owner.cf, '_translation_admittance', None)
+        if admittance is None or admittance.settings != options['admittance']:
+            raise RuntimeError('FC translation admittance was not configured before takeoff')
+    admittance_contact = False
+    admittance_ready_once = False
     push_force = options.get('push_force_rendering')
     if push_force is not None and getattr(owner.cf, '_push_force_rendering', None) != push_force:
         raise RuntimeError('FC push rendering was not configured before takeoff')
@@ -431,7 +442,7 @@ def run_level_coast(owner, config):
     inertial_motion = mass_emulation and options['command_mode'] == 'position'
     push_limit = options.get('max_push_acceleration_m_s2') if inertial_motion else None
     settle_before_estimator_restore = (
-        switch_estimators and handoff_enabled and options['command_mode'] == 'position'
+        switch_estimators and handoff_enabled and options['command_mode'] in ('position', 'admittance')
         and impulse_options is None
     )
     impulse_stop = ImpulseStop(impulse_options, IMPULSE_MAX_SAMPLE_GAP_S) if impulse_options is not None else None
@@ -599,6 +610,10 @@ def run_level_coast(owner, config):
                 owner.lo_commander.send_zdistance_setpoint(0., 0., 0., nominal[2])
             else:
                 send_pwm_replay(owner.cf, cycle.interaction_direction_xy, nominal[2], *replay_command)
+        elif command_mode == 'firmware_admittance':
+            owner.lo_commander.send_position_setpoint(*cycle.hold_position, yaw)
+            if not admittance.push:
+                admittance.begin()
         elif command_mode == 'level_zdistance':
             owner.lo_commander.send_zdistance_setpoint(0., 0., 0., float(nominal[2]))
         elif yaw is not None:
@@ -613,6 +628,9 @@ def run_level_coast(owner, config):
             pot_release.disarm()
 
     try:
+        if admittance is not None:
+            send()
+            admittance.standby()
         print('[interaction] startup', flush=True)
         while start is None or time.monotonic() - start < options['duration_s']:
             owner._safe_sleep(0.)  # Sticky battery and operator abort checks.
@@ -668,7 +686,14 @@ def run_level_coast(owner, config):
             sample_now = time.monotonic()
             if selector is not None:
                 selector.ready(sample_now)  # Check pending-switch failures on every sample.
+            admittance_sample = admittance.sample() if admittance is not None else None
+            admittance_ready = admittance_sample is None or admittance_sample['fcKid.phase'] == 1
+            admittance_ready_once = admittance_ready_once or admittance_ready
+            if not admittance_ready_once and sample_now >= startup_deadline:
+                raise RuntimeError('FC translation admittance did not reach standby')
             enabled = cycle.detection_enabled(sample_now)
+            if cycle.phase != 'contact':
+                enabled = enabled and admittance_ready
             if enabled and not detection_was_enabled:
                 # Clear the projected-release latch and discard all evidence
                 # collected before grace expired. Do not count the blind gap.
@@ -766,7 +791,7 @@ def run_level_coast(owner, config):
             motion_position = None
             vicon_time = None
             stop_reference = {'stop_velocity_source': 'crazyflie_state_estimate'}
-            position_motion = options['command_mode'] == 'position' and (
+            position_motion = options['command_mode'] in ('position', 'admittance') and (
                 started or (cycle.phase == 'contact'
                             and (options['coasting_enabled'] or not released)))
             legacy_coast_motion = (options['coasting_enabled'] and not scurve_mode
@@ -889,10 +914,27 @@ def run_level_coast(owner, config):
                     impulse_capture_goal = curve_hold
             changed = cycle.update(
                 state['position'], state['velocity'], sample_now,
-                armed=gate.armed and yaw_ready and hover_ready, started=started, released=released,
+                armed=gate.armed and yaw_ready and hover_ready and admittance_ready,
+                started=started, released=released,
                 interaction_direction=direction, interaction_direction_source=direction_source,
                 stop_velocity=stop_velocity, curve_completed=curve_completed,
                 curve_hold_position=curve_hold)
+            if admittance is not None and changed:
+                if previous == 'contact':
+                    # Confirm FC roll authority is released before any coast command.
+                    admittance.release()
+                    admittance_contact = False
+                elif cycle.phase == 'contact':
+                    admittance_contact = admittance.accepts_direction(
+                        cycle.interaction_direction_xy, float(state['attitude_rpy'][2]))
+                    if not admittance_contact:
+                        owner._log_event('Level Coast Admittance Skipped', {
+                            'reason': 'outside_body_positive_y',
+                            'interaction_direction_xy': cycle.stop_status(state['velocity'])[
+                                'interaction_direction_xy'],
+                        })
+                    if previous in ('coast', 'capture'):
+                        cycle.hold_position[:2] = state['position'][:2]
             if firmware_capture_done and cycle.phase == 'capture':
                 details = {'coast_command_mode': 'scurve', 'capture_owner': 'firmware',
                            'hold_position_m': curve_hold,
@@ -1038,9 +1080,15 @@ def run_level_coast(owner, config):
             # Legacy attitude authority follows the transmitted command. The
             # S-curve starts only after its selected estimator request is confirmed.
             selected_mode = options['coast_command_mode' if cycle.phase == 'coast' else 'command_mode']
-            command_mode = ('firmware_scurve' if curve is not None and curve.active else
-                            ('position_follow' if selected_mode == 'position' else 'level_zdistance')
-                            if cycle.level else 'position_hold')
+            command_mode = 'position_hold'
+            if curve is not None and curve.active:
+                command_mode = 'firmware_scurve'
+            elif cycle.level:
+                if selected_mode == 'admittance':
+                    if admittance_contact:
+                        command_mode = 'firmware_admittance'
+                else:
+                    command_mode = 'position_follow' if selected_mode == 'position' else 'level_zdistance'
             if (push_force is not None and cycle.phase == 'contact' and cycle.level
                     and cycle.interaction_direction_xy is not None):
                 command_mode = 'firmware_direct_pwm' if pwm_replay is not None else 'firmware_push_render'
@@ -1174,6 +1222,7 @@ def run_level_coast(owner, config):
                 labels = {'position_hold': 'hold', 'position_follow': 'pos',
                           'level_zdistance': 'ori', 'firmware_push_render': 'force render',
                           'firmware_direct_pwm': 'direct PWM replay',
+                          'firmware_admittance': 'admittance',
                           'firmware_scurve': 's-curve', 'position_capture': 'capture'}
                 print(f'[interaction] cmd: {labels[previous_command_mode]} -> {labels[command_mode]}', flush=True)
             if released:
@@ -1226,13 +1275,17 @@ def run_level_coast(owner, config):
         if pwm_replay is not None:
             pwm_replay.reset()
         try:
-            if curve is not None:
-                curve.cancel()
+            if admittance is not None:
+                admittance.close()
         finally:
             try:
-                if selector is not None:
-                    selector.close()
+                if curve is not None:
+                    curve.cancel()
             finally:
-                if options['yaw_rate_damping']:
-                    yaw_guard.finish()
-                owner._set_contact_pid_attitude_authority(False)
+                try:
+                    if selector is not None:
+                        selector.close()
+                finally:
+                    if options['yaw_rate_damping']:
+                        yaw_guard.finish()
+                    owner._set_contact_pid_attitude_authority(False)

@@ -20,13 +20,17 @@ PRESET_YIELD_TAG = 'bolt-fcyld-26121502'
 PRESET_YIELD_VERSION = 7
 YIELD_TAG = 'bolt-fcyld-26121503'
 YIELD_VERSION = 8
-YIELD_VERSIONS = {PRESET_YIELD_VERSION, YIELD_VERSION}
+TRANSLATION_TAG = 'bolt-fcyld-26121504'
+TRANSLATION_VERSION = 9
+YIELD_VERSIONS = {PRESET_YIELD_VERSION, YIELD_VERSION, TRANSLATION_VERSION}
 YIELD_CONTROLLER = 'yield_admittance'
 PRESET_YIELD_MASSES = (340, 85)
 MASS_PARAM = 'fcKid.massG'
 YIELD_PARAM = 'fcKid.yieldAtN'
+PUSH_PARAM = 'fcKid.push'
 ADM_FIELDS = {'virtA', 'virtV', 'posErr', 'boundary'}
-IMAGE_TAGS = {YIELD_VERSION: YIELD_TAG, PRESET_YIELD_VERSION: PRESET_YIELD_TAG,
+IMAGE_TAGS = {TRANSLATION_VERSION: TRANSLATION_TAG, YIELD_VERSION: YIELD_TAG,
+              PRESET_YIELD_VERSION: PRESET_YIELD_TAG,
               5: ADM_TAG, 1: TAG, 2: DIAG_TAG, 3: CAP_TAG, 4: ROLL_TAG}
 MIX_GROUP = 'FC_KID_MIX'
 MIX_FIELDS = dict(mixFault='uint8_t', mixMotor='uint8_t', faultUs='uint32_t',
@@ -64,6 +68,13 @@ def _yield_force(settings):
     raise ValueError('yield_threshold_n must be a positive finite number in newtons')
 
 
+def _yield_mass(settings):
+    mass = settings.get('target_mass_g')
+    if type(mass) is not int or not 1 <= mass <= 65535:
+        raise ValueError('LB12 yield_admittance requires target_mass_g in 1–65535 whole grams')
+    return mass
+
+
 def requested(mission):
     cfg = ((mission or {}).get('Interaction') or {}).get('config') or {}
     if (cfg.get('behavior') != BEHAVIOR and 'fc_kid' not in cfg
@@ -82,9 +93,7 @@ def requested(mission):
     if settings.get('controller', 'tracking') not in ('tracking', 'admittance', YIELD_CONTROLLER):
         raise ValueError('Unknown FC KID controller')
     if settings.get('controller') == YIELD_CONTROLLER:
-        mass = settings.get('target_mass_g')
-        if type(mass) is not int or not 1 <= mass <= 65535:
-            raise ValueError('LB12 yield_admittance requires target_mass_g in 1–65535 whole grams')
+        _yield_mass(settings)
         _yield_force(settings)
     elif 'yield_threshold_n' in settings:
         raise ValueError('yield_threshold_n requires yield_admittance')
@@ -202,15 +211,20 @@ def fresh(logs, group):
     return logs.get_latest_group_log_data(group)
 
 
-def check_launch(controller):
+def check_transport(controller):
     a = controller.args
     if not (a.interaction and a.orchestrated and a.drone_id == 'lb12' and a.vicon
             and a.controller_type == 'pid' and controller.uri == 'usb://0'
             and not (a.ground_test or a.skip_arm or a.skip_takeoff or a.skip_landing
                      or a.droneless or getattr(a, 'crazysim', False))
-            and not getattr(a, 'sense', False)
-            and len(controller.missions) == 1 and requested(controller.mission)):
+            and len(controller.missions) == 1):
         raise ValueError('FC KID requires the single LB12 USB, Vicon and PID mission')
+
+
+def check_launch(controller):
+    check_transport(controller)
+    if getattr(controller.args, 'sense', False) or not requested(controller.mission):
+        raise ValueError('Use the standalone LB12 FC KID mission without force sensing')
 
 
 def verify_board(cf):
@@ -255,21 +269,24 @@ def preflight(controller):
     if version in YIELD_VERSIONS:
         if version == PRESET_YIELD_VERSION and mass not in PRESET_YIELD_MASSES:
             raise ValueError('This LB12 firmware requires target_mass_g of 340 or 85; update the FC firmware')
-        # Only write on a verified, idle LB12. The FC owns the comparison.
-        param = controller.cf.param
-        threshold = _yield_force(settings)
-        param.set_value(MASS_PARAM, str(mass))
-        param.set_value(YIELD_PARAM, str(settings['yield_threshold_n']))
-        board_settings = confirm_firmware_mode_parameters(
-            param, expected={MASS_PARAM: mass, YIELD_PARAM: threshold, MODE: 0})
-        if _fc_float(board_settings[YIELD_PARAM]) != threshold:
-            raise RuntimeError('FC KID yield threshold readback mismatch')
         controller._fc_kid_mass = mass
-        controller._fc_kid_yield_n = threshold
-        LOG.info('FC KID yield threshold verified at %.6g N', threshold)
+        controller._fc_kid_yield_n = configure_yield(controller.cf.param, mass, settings)
     LOG.info('LB12 FC KID verified: %s, %d g, CoM to IMU (m) %s',
              board.get('image_tag', IMAGE_TAGS[controller._fc_kid_version]), mass, IMU_FROM_COM_M)
     controller._fc_kid_preflight_passed = True
+
+
+def configure_yield(param, mass, settings):
+    """Write and read back the settings on a verified, idle LB12."""
+    threshold = _yield_force(settings)
+    param.set_value(MASS_PARAM, str(mass))
+    param.set_value(YIELD_PARAM, str(settings['yield_threshold_n']))
+    board_settings = confirm_firmware_mode_parameters(
+        param, expected={MASS_PARAM: mass, YIELD_PARAM: threshold, MODE: 0})
+    if _fc_float(board_settings[YIELD_PARAM]) != threshold:
+        raise RuntimeError('FC KID yield threshold readback mismatch')
+    LOG.info('FC KID yield threshold verified at %.6g N', threshold)
+    return threshold
 
 
 def settled(logs, xyz):

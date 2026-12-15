@@ -329,6 +329,32 @@ class LevelCoastStateTests(unittest.TestCase):
 
 
 class LevelCoastLoopTests(unittest.TestCase):
+    def test_admittance_releases_roll_before_scurve_and_accepts_another_push(self):
+        control, _, phases, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            grace_start='release', grace_time=.03, scurve_completion_s=.30,
+            force_direction_fn=lambda _: [0., 1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16 or .26 <= t < .34)
+        stages = control.admittance_stages
+        self.assertEqual([event for _, event in stages],
+                         ['standby', 'begin', 'release', 'begin', 'release', 'close'])
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+        self.assertTrue(any(p['coast_preempted'] for p in phases))
+        for release_time, (dispatch_time, _) in zip(
+                [t for t, stage in stages if stage == 'release'],
+                control.curve_clock['releases'], strict=True):
+            self.assertLessEqual(release_time, dispatch_time)
+
+    def test_unconfirmed_admittance_release_prevents_scurve_dispatch(self):
+        control, _, _, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            curve_fault='admittance_release',
+            force_direction_fn=lambda _: [0., 1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16)
+        self.assertEqual(control.curve_clock['releases'], [])
+        self.assertEqual([event for _, event in control.admittance_stages],
+                         ['standby', 'begin', 'release', 'close'])
+
     def test_initial_motion_only_before_first_contact_for_all_detectors(self):
         for detector in ('model','potentiometer','vel'):
             with self.subTest(detector=detector):
@@ -1163,6 +1189,8 @@ class LevelCoastLoopTests(unittest.TestCase):
         config['level_coast']['follow_yaw'] = follow_yaw
         config['level_coast']['yaw_rate_damping'] = yaw_rate_damping
         config['level_coast']['command_mode'] = command_mode
+        if command_mode == 'admittance':
+            config['level_coast']['admittance'] = {'target_mass_g': 356, 'yield_threshold_n': .356}
         if initial_motion_options is not None:
             config['level_coast']['initial_motion']=initial_motion_options
         # These existing scenarios audit the explicit legacy comparison path.
@@ -1209,6 +1237,24 @@ class LevelCoastLoopTests(unittest.TestCase):
         control.lo_commander = FakeCommander()
         control.hl_commander = FakeCommander()
         control.cf = SimpleNamespace(param=SimpleNamespace(set_value=Mock(), set_value_raw=Mock()))
+        if command_mode == 'admittance':
+            from Interaction.translation_admittance import TranslationAdmittance
+            stages = control.admittance_stages = []
+            admittance = SimpleNamespace(settings=config['level_coast']['admittance'], push=False)
+
+            def admittance_event(event, push):
+                stages.append((clock['t'], event))
+                if event == 'release' and curve_fault == 'admittance_release':
+                    raise RuntimeError('release not confirmed')
+                admittance.push = push
+            admittance.standby = lambda: admittance_event('standby', False)
+            admittance.begin = lambda: admittance_event('begin', True)
+            admittance.release = lambda: admittance_event('release', False)
+            admittance.close = lambda: admittance_event('close', False)
+            admittance.sample = lambda: {'fcKid.phase': 2 if admittance.push else 1}
+            admittance.accepts_direction = lambda direction, yaw: (
+                TranslationAdmittance.accepts_direction(admittance, direction, yaw))
+            control.cf._translation_admittance = admittance
         mass_telemetry = nullcontext()
         if push_mass_kg is not None:
             from Interaction.push_force_rendering import configuration as push_force_configuration
@@ -1251,6 +1297,9 @@ class LevelCoastLoopTests(unittest.TestCase):
                 'hlCommander.pRelReady': 1, 'hlCommander.pRelAutoTime': 0,
             }, 1000. + clock['t'])
             def curve_release(_cf, **event):
+                if command_mode == 'admittance':
+                    self.assertFalse(control.cf._translation_admittance.push,
+                                     'S-curve started before admittance released roll')
                 expected_estimator = 2 if estimator_switch_at == 'never' else 3
                 self.assertEqual(curve_clock['estimator'], expected_estimator,
                                  'S-curve started before estimator confirmation')

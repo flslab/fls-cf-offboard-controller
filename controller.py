@@ -1395,6 +1395,14 @@ class Controller:
             self._fc_kid_active = any(fc_kid_active.requested(m) for m in self.missions)
             if self._fc_kid_active:
                 fc_kid_active.check_launch(self)
+            from Interaction.translation_admittance import configuration, check_launch
+            translation = self.mission.get('Interaction', {}).get('config') or {}
+            self._translation_admittance = configuration(translation)
+            if (self.args.drone_id == 'lb11'
+                    and self.mission['drones']['lb11'].get('interaction') == 'pusher'):
+                self._translation_admittance = None
+            if self._translation_admittance is not None:
+                check_launch(self)
             if (getattr(self.args, 'interaction', False) and not getattr(self.args, 'ground_test', False)
                     and self.mission['drones'][self.args.drone_id].get('interaction') == 'pusher'):
                 from Interaction.guarded_waypoint import GuardedWaypoint
@@ -2209,6 +2217,9 @@ class Controller:
                 if getattr(self, '_fc_kid_active', False):
                     from Interaction import fc_kid_active
                     selected = fc_kid_active.mission_logs(self.cf, selected)
+                elif getattr(self, '_translation_admittance', None) is not None:
+                    from Interaction.translation_admittance import mission_logs
+                    selected = mission_logs(self.cf, selected)
                 self.log_manager.init_cf_logger(
                     self.cf, selected,
                     self.args.cf_log_period,
@@ -2673,6 +2684,11 @@ class Controller:
         if getattr(self, '_fc_kid_active', False):
             from Interaction.fc_kid_active import preflight
             preflight(self)
+        if getattr(self, '_translation_admittance', None) is not None:
+            from Interaction.translation_admittance import TranslationAdmittance
+            admittance = TranslationAdmittance(self.cf, self.log_manager, self._translation_admittance)
+            admittance.prepare()
+            self.cf._translation_admittance = admittance
         self.verify_firmware_pid_reset_ready()
         self.verify_contact_attitude_final_prearm_ready()
         position_pid = getattr(self, '_offboard_position_pid', None)
