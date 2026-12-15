@@ -74,6 +74,20 @@ class PositionHandoffTests(unittest.TestCase):
         self.assertFalse(h.complete)
         self.assertLess(np.dot(old,[.25,-.2]),0)
 
+    def test_lb12_fallback_captures_with_bounded_seed_after_high_outgoing_tilt(self):
+        h = PositionHandoff(parameters(), {'max_offset_enabled': False}, {})
+        incoming = np.array([4.204033851623535, 23.29046058654785])
+        cmd, log = self.update(h, 0., incoming=incoming)
+        incoming_accel = 9.81 * math.radians(math.hypot(*incoming))
+        self.assertTrue(np.isfinite(cmd).all())
+        self.assertAlmostEqual(log['position_handoff_incoming_acceleration_m_s2'], incoming_accel)
+        np.testing.assert_allclose(
+            log['position_handoff_nominal_pitch_roll_deg'], incoming[::-1] * (.8 / incoming_accel))
+        for k in range(1, 101):
+            _, log = self.update(h, k * .01)
+            self.assertLessEqual(np.linalg.norm(log['position_handoff_acceleration_m_s2']), .800000001)
+        self.assertTrue(h.complete)
+
     def test_hold_anchor_is_physical_not_frozen_bias_offset_and_remains_corrected(self):
         h=PositionHandoff(parameters(), {}, {})
         for k in range(60):
@@ -252,8 +266,8 @@ class PositionHandoffTests(unittest.TestCase):
                 self.assertTrue(h.complete)
 
     def test_infeasible_commands_do_not_silently_freeze(self):
-        with self.assertRaisesRegex(ValueError,'envelope'):
-            self.update(PositionHandoff(parameters(),{},{}),0,incoming=(20,0))
+        with self.assertRaisesRegex(ValueError,'outgoing roll/pitch'):
+            self.update(PositionHandoff(parameters(),{},{}),0,incoming=(math.nan,0))
         with self.assertRaisesRegex(ValueError,'velocity limits'):
             self.update(PositionHandoff(parameters(),{},{}),0,v=(3,0,0))
         with self.assertRaisesRegex(ValueError,'offset'):
@@ -269,8 +283,7 @@ class PositionHandoffTests(unittest.TestCase):
             self.update(PositionHandoff(parameters(), {'max_offset_enabled': False}, {}),
                         0., v=(3., 0., 0.))
         with self.assertRaisesRegex(ValueError, 'envelope'):
-            self.update(PositionHandoff(parameters(), {'max_offset_enabled': False}, {}),
-                        0., incoming=(20., 0.))
+            h.check_incoming_command((20., 0.))
 
     def test_slower_vicon_stream_advances_dwell_only_on_new_samples(self):
         h=PositionHandoff(parameters(), {}, {})

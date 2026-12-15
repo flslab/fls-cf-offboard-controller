@@ -132,6 +132,7 @@ class PositionHandoff:
         self.cross_axis = self.cross_target = None
         self.push_axis = self.furthest_along_m = None
         self.brake_release_axis = None
+        self.incoming_acceleration_m_s2 = None
         self.acceleration = np.zeros(2)
         self.measured_acceleration = np.zeros(2)
         self.settled_since = None
@@ -205,7 +206,11 @@ class PositionHandoff:
             rp = np.asarray(incoming_rp_deg, dtype=float)
             if rp.shape != (2,) or not np.isfinite(rp).all():
                 raise ValueError('Position handoff requires the outgoing roll/pitch command')
-            self.check_incoming_command(rp)
+            self.incoming_acceleration_m_s2 = 9.81 * math.radians(math.hypot(*rp))
+            # A direct capture must proceed even if the previous controller
+            # exceeded the acceleration that the capture controller can command.
+            if self.incoming_acceleration_m_s2 > max_accel:
+                rp = rp * (max_accel / self.incoming_acceleration_m_s2)
             self.initial_acceleration = rotation.T @ (-9.81 * np.radians(rp[::-1]))
             if (self.scurve_brake_release and direction is not None
                     and self.initial_acceleration @ direction < 0.):
@@ -323,6 +328,7 @@ class PositionHandoff:
             'position_handoff_elapsed_s': elapsed, 'position_handoff_allow_hold': bool(allow_hold),
             'position_handoff_goal_m': None if self.goal is None else self.goal.tolist(),
             'position_handoff_anchor_m': None if self.anchor is None else self.anchor.tolist(),
+            'position_handoff_incoming_acceleration_m_s2': self.incoming_acceleration_m_s2,
             'position_handoff_acceleration_m_s2': self.acceleration.tolist(),
             'position_handoff_measured_acceleration_m_s2': self.measured_acceleration.tolist(),
             'position_handoff_velocity_bias_m_s': (v[:2]-mv[:2]).tolist(),
