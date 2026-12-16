@@ -14,7 +14,7 @@ class TranslationXYTests(unittest.TestCase):
         blocks = {kid.GROUP: {'fcKid.yieldN': {}}, kid.DIAG_GROUP: {}, kid.MIX_GROUP: {}}
         with patch.object(kid, 'log_blocks', return_value=blocks), \
                 patch.object(kid, 'confirm_firmware_mode_parameters', return_value={}) as confirm:
-            for tag in ('bolt-fcyld-26121506', 'bolt-fcyld-26121507'):
+            for tag in ('bolt-fcyld-26121506', 'bolt-fcyld-26121507', 'bolt-fcyld-26121508'):
                 with self.subTest(tag=tag), patch.object(kid, 'firmware_tag', return_value=tag):
                     self.assertEqual(kid.verify_board(self.a.cf)['image_tag'], tag)
                     self.assertEqual(confirm.call_args.kwargs['expected']['fcKid.version'], 10)

@@ -2,6 +2,7 @@ from cflib import crazyflie
 import argparse
 from copy import deepcopy
 import datetime
+import gc
 import json
 from typing import Callable
 import math
@@ -2686,6 +2687,16 @@ class Controller:
             preflight(self)
         if getattr(self, '_translation_admittance', None) is not None:
             from Interaction.translation_admittance import TranslationAdmittance
+            # Move a full collection ahead of the final pre-arm checks so
+            # telemetry can refresh during board verification. Keep auto GC on.
+            started = time.monotonic()
+            collected = gc.collect(2)
+            elapsed_ms = (time.monotonic() - started) * 1000
+            logger.info("LB12 pre-arm GC2 took %.1f ms, collected %d objects",
+                        elapsed_ms, collected)
+            self.log_manager.add_log_entry("events", {
+                "time": time.time(), "duration_ms": elapsed_ms, "collected": collected,
+            }, name="Pre-arm GC2")
             admittance = TranslationAdmittance(self.cf, self.log_manager, self._translation_admittance)
             admittance.prepare()
             self.cf._translation_admittance = admittance
