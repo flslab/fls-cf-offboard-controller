@@ -956,14 +956,21 @@ def run_level_coast(owner, config):
                 else:
                     impulse_capture_goal = curve_hold
             retain_hold = False
+            admittance_status = {}
             if admittance is not None and previous == 'contact' and released:
-                # Release FC authority before dispatching any coast command.
-                # A contact alone does not authorize a new hover point.
-                retain_hold = not admittance.release()
-                admittance_contact = False
+                # release() confirms push=0 and clears the body axis. Keep the
+                # latched direction and the actual takeover result in the log.
+                axis_code = admittance.axis_code if admittance_contact else None
+                yielded = admittance.release()
+                admittance_status = {'fc_kid_axis_code': axis_code, 'fc_kid_yielded': yielded}
+                # Yield gates control during contact. A valid release can still
+                # need S-curve braking even when the position PID kept control.
+                retain_hold = not yielded and not (scurve_coast and admittance_contact)
                 if retain_hold:
                     owner._log_event('Level Coast Hold Retained', {
-                        'reason': 'no_yield', 'hold_position_m': cycle.hold_position.tolist()})
+                        'reason': 'no_yield' if admittance_contact else 'admittance_unavailable',
+                        'hold_position_m': cycle.hold_position.tolist()})
+                admittance_contact = False
             changed = cycle.update(
                 state['position'], state['velocity'], sample_now,
                 armed=gate.armed and yaw_ready and hover_ready and admittance_ready,
@@ -975,6 +982,7 @@ def run_level_coast(owner, config):
                 if cycle.phase == 'contact':
                     admittance_contact = not admittance.fallback and admittance.select_direction(
                         cycle.interaction_direction_xy, float(state['attitude_rpy'][2]))
+                    admittance_status['fc_kid_axis_code'] = admittance.axis_code if admittance_contact else None
                     if not admittance_contact:
                         owner._log_event('Level Coast Admittance Skipped', {
                             'reason': ('admittance_disabled' if admittance.fallback else
@@ -1248,7 +1256,7 @@ def run_level_coast(owner, config):
                 owner._log_event('Level Coast Phase Changed', {
                     'previous': previous, 'phase': cycle.phase, 'released': released,
                     'xy_speed_m_s': float(np.linalg.norm(state['velocity'][:2])),
-                    **stop_status,
+                    **stop_status, **admittance_status,
                     'elapsed_s': time.monotonic() - start,
                     'hold_position_m': cycle.hold_position.tolist(),
                     'grace_start': options['grace_start'],
@@ -1291,7 +1299,7 @@ def run_level_coast(owner, config):
                 'time': now, 'behavior': 'level_coast', 'phase': cycle.phase,
                 'state_time': state['time'], 'position_m': state['position'].tolist(),
                 'velocity_m_s': state['velocity'].tolist(),
-                **stop_status,
+                **stop_status, **admittance_status,
                 'external_force_N': output.estimate.external_force.tolist(),
                 'force_estimator': pipeline.force_estimator,
                 'force_estimator_ready': pipeline.last_impulse_ready,

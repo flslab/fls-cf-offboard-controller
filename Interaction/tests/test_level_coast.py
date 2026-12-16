@@ -359,8 +359,8 @@ class LevelCoastLoopTests(unittest.TestCase):
         self.assertEqual([s for _, s in control.admittance_stages], ['close'])
         self.assertEqual(phases, [])
 
-    def test_subthreshold_release_retains_original_target_and_skips_curve(self):
-        for estimator in ('detect', 'release'):
+    def test_subthreshold_push_holds_until_release_then_brakes_with_locked_axis(self):
+        for estimator in ('detect', 'release', 'never'):
             with self.subTest(estimator=estimator):
                 control, commands, phases, _ = self.run_scenario(
                     'model', command_mode='admittance', coast_command_mode='scurve',
@@ -368,23 +368,62 @@ class LevelCoastLoopTests(unittest.TestCase):
                     force_direction_fn=lambda _: [0., 1., 0.],
                     position_fn=lambda t: [0., .25 if t > .10 else 0., 1.],
                     pressed_fn=lambda t: .08 <= t < .16, yield_results=[False])
+                contact, = [p for p in phases if p['phase'] == 'contact']
                 released, = [p for p in phases if p['previous'] == 'contact']
-                self.assertEqual(released['command_mode'], 'position_hold')
-                self.assertEqual(released['hold_position_m'], [0., 0., 1.])
-                self.assertEqual(control.curve_clock['releases'], [])
+                self.assertEqual(released['command_mode'], 'firmware_scurve')
+                self.assertFalse(released['fc_kid_yielded'])
+                for p in (contact, released):
+                    self.assertEqual(p['fc_kid_axis_code'], 9001)
+                    self.assertEqual(p['interaction_direction_xy'], [0., 1.])
+                release_time, = [t for t, stage in control.admittance_stages if stage == 'release']
+                (dispatch, _), = control.curve_clock['releases']
+                self.assertEqual(dispatch, release_time)
+                during = [args[:3] for t, name, args in commands
+                          if .11 <= t < release_time and name == 'send_position_setpoint']
+                self.assertTrue(during)
+                self.assertTrue(all(target == (0., 0., 1.) for target in during))
                 self.assertEqual(control.curve_clock['requested'], 2)
-                self.assertTrue(all(args[:3] == (0., 0., 1.) for t, name, args in commands
-                                    if t > .18 and name == 'send_position_setpoint'))
 
-    def test_only_yielded_push_dispatches_scurve(self):
+    def test_each_release_keeps_its_own_direction_and_yield_outcome(self):
         control, _, phases, _ = self.run_scenario(
             'model', command_mode='admittance', coast_command_mode='scurve',
             grace_start='release', grace_time=.03, yield_results=[False, True],
-            force_direction_fn=lambda _: [0., 1., 0.],
+            force_direction_fn=lambda t: [0., 1., 0.] if t < .2 else [-1., 0., 0.],
             pressed_fn=lambda t: .08 <= t < .16 or .26 <= t < .34)
-        self.assertEqual([p['phase'] for p in phases if p['previous'] == 'contact'],
-                         ['grace', 'coast'])
+        releases = [p for p in phases if p['previous'] == 'contact']
+        self.assertEqual([p['phase'] for p in releases], ['coast', 'coast'])
+        self.assertEqual([p['fc_kid_axis_code'] for p in releases], [9001, 18001])
+        self.assertEqual([p['fc_kid_yielded'] for p in releases], [False, True])
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+
+    def test_subthreshold_release_honors_disabled_coast_and_low_speed_refusal(self):
+        for enabled in (False, True):
+            with self.subTest(coasting_enabled=enabled):
+                control, _, phases, _ = self.run_scenario(
+                    'model', command_mode='admittance', coast_command_mode='scurve',
+                    coasting_enabled=enabled, release_rejection=(7, 4),
+                    grace_start='release', grace_time=0., speed_fn=lambda t: .001,
+                    force_direction_fn=lambda _: [0., 1., 0.],
+                    pressed_fn=lambda t: .08 <= t < .16, yield_results=[False])
+                release, = [p for p in phases if p['previous'] == 'contact']
+                self.assertEqual(release['command_mode'], 'position_hold')
+                self.assertFalse(release['fc_kid_yielded'])
+                self.assertEqual(release['fc_kid_axis_code'], 9001)
+                self.assertEqual(len(control.curve_clock['releases']), int(enabled))
+                if not enabled:
+                    self.assertEqual(release['hold_position_m'], [0., 0., 1.])
+                events = [call.args[0] for call in control._log_event.call_args_list]
+                self.assertEqual(events.count('Level Coast S-Curve Skipped'), int(enabled))
+
+    def test_subthreshold_release_waits_for_estimator_ack(self):
+        control, _, _, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            estimator_switch_at='release', estimator_delay_s=.05,
+            force_direction_fn=lambda _: [0., 1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16, yield_results=[False])
+        released, = [t for t, stage in control.admittance_stages if stage == 'release']
         self.assertEqual(len(control.curve_clock['releases']), 1)
+        self.assertGreaterEqual(control.curve_clock['releases'][0][0], released + .05)
 
     def test_xy_admittance_changes_axis_after_release(self):
         control, _, _, _ = self.run_scenario(
@@ -1362,6 +1401,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                 if not admittance.push:
                     return TranslationAdmittance.release(admittance)
                 admittance_event('release', False)
+                admittance.axis_code = 0
                 return True if yield_results is None else yield_results.pop(0)
             admittance.release = release_admittance
             admittance.close = lambda: admittance_event('close', False)
