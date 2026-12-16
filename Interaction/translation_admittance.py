@@ -1,10 +1,13 @@
 """Give FC KID horizontal authority only during the existing translation push."""
 
 import math
+from threading import Event
 import time
 
 from Interaction import fc_kid_active as kid
 from Interaction.firmware_parameter_confirmation import confirm_firmware_mode_parameters
+
+YIELD_COUNT = 'fcKid.yieldCnt'
 
 
 def configuration(config):
@@ -51,6 +54,8 @@ class TranslationAdmittance:
         self.settings = settings
         self.fallback = False
         self.recover_mixer = False
+        self.retry_warmup = False
+        self.warmup_attempts = 0
         self.quiet_since = None
         self.reset_time = None
         self.last_quiet = None
@@ -58,30 +63,41 @@ class TranslationAdmittance:
         self.push = False
         self.push_param = kid.XY_PUSH_PARAM
         self.axis_code = 0
+        self.yield_count = 0
+        self.yielded_before_abort = False
 
     def prepare(self):
-        board = kid.verify_board(self.cf)
-        if board['fcKid.version'] == kid.ROLL_ONLY_VERSION:
+        if kid.verify_board(self.cf).controller != kid.YIELD_CONTROLLER:
+            raise RuntimeError('translation admittance requires FC KID yield telemetry')
+        params = self.cf.param.toc.toc.get('fcKid', {})
+        if 'pushXY' in params:
+            self.push_param = kid.XY_PUSH_PARAM
+        elif 'push' in params:
             self.push_param = kid.PUSH_PARAM
-        elif board['fcKid.version'] != kid.TRANSLATION_VERSION:
-            raise RuntimeError(f'translation admittance requires {kid.TRANSLATION_TAG}')
-        confirm_firmware_mode_parameters(self.cf.param, expected={self.push_param: 0})
+        else:
+            raise RuntimeError('translation admittance requires fcKid.pushXY or fcKid.push')
+        if 'yieldCnt' not in params:
+            raise RuntimeError('Translation requires FC position hold until Yield (missing fcKid.yieldCnt)')
+        confirm_firmware_mode_parameters(self.cf.param, expected={self.push_param: 0, YIELD_COUNT: 0})
         kid.configure_yield(self.cf.param, kid._yield_mass(self.settings), self.settings)
 
     def standby(self):
         self.enabled = True
         self.cf.param.set_value(kid.MODE, '3')
         confirm_firmware_mode_parameters(
-            self.cf.param, timeout_s=.25, expected={kid.MODE: 3, self.push_param: 0})
+            self.cf.param, timeout_s=.15, expected={
+                kid.MODE: 3, self.push_param: 0, kid.MASS_PARAM: kid._yield_mass(self.settings),
+                kid.YIELD_PARAM: kid._yield_force(self.settings)})
 
     def sample(self):
-        expected_mode = 0 if self.fallback and not self.enabled else 3
+        expected_mode = 3 if self.enabled else 0
         if (int(self.cf.param.get_value(kid.MODE)) != expected_mode
                 or int(self.cf.param.get_value(self.push_param)) != (self.axis_code if self.push else 0)):
             raise RuntimeError('FC translation admittance authority changed during the mission')
         row = kid.fresh(self.logs, kid.GROUP)
         allowed = (0, 1, 5) if self.enabled else (0, 5)
-        if self.fallback and (row['fcKid.active'] or row['fcKid.phase'] not in allowed):
+        if (self.fallback or not self.enabled) and (
+                row['fcKid.active'] or row['fcKid.phase'] not in allowed):
             raise RuntimeError('Unexpected FC KID activity after position fallback')
         return row
 
@@ -101,35 +117,65 @@ class TranslationAdmittance:
         confirm_firmware_mode_parameters(
             self.cf.param, timeout_s=.04, expected={kid.MODE: 0, self.push_param: 0})
         self.recover_mixer = code == 5 and self.push and phase == 'contact'
+        # A timeout during passive warmup is retryable. Never replay a push.
+        self.retry_warmup = code == 7 and not self.push and phase != 'contact'
         self.reset_time = time.time()
         self.quiet_since = None
+        self.yielded_before_abort = self.push and row.get('fcKid.yielded') == 1
+        self.yield_count = 0  # Mode 0 also clears the FC counter.
         self.enabled = self.push = False
         self.axis_code = 0
         self.fallback = True
         log_event('Level Coast Admittance Disabled', {
             'reason_code': code, 'contact_command': 'position_hold',
-            'until': 'verified_standby' if self.recover_mixer else 'mission_end'})
+            'until': 'verified_standby' if self.recover_mixer or self.retry_warmup else 'mission_end'})
+
+    def _settled(self, state, hover_ready, dwell_s):
+        quiet = (hover_ready and math.hypot(*state['velocity']) < .08
+                 and math.hypot(*state['angular_velocity']) < .2
+                 and max(map(abs, state['attitude_rpy'][:2])) < math.radians(5)
+                 and all(7000 < state['motor_state'].get(f'motor.m{i}', 0) < 65535
+                         for i in range(1, 5)))
+        if not quiet:
+            self.quiet_since = None
+            return False
+        stamp = state['time']
+        if self.quiet_since is None or not 0 < stamp - self.last_quiet <= .05:
+            self.quiet_since = stamp
+        self.last_quiet = stamp
+        return stamp - self.quiet_since >= dwell_s
+
+    def warmup(self, row, state, hover_ready, log_event):
+        """Advance only on fresh hold samples, without blocking the command loop."""
+        if self.push or row['fcKid.active'] or (self.fallback and not self.retry_warmup):
+            return False
+        if not self.enabled:
+            # The old fault may still be in flight after confirming mode=0.
+            if row['fcKid.phase'] != 0 or row['fcKid.reason'] or row['fcKid.yieldN'] != 0:
+                self.quiet_since = None
+                return False
+        if not self._settled(state, hover_ready, .20):
+            return False
+        if not self.enabled:
+            self.standby()
+            self.warmup_attempts += 1
+            log_event('Level Coast Admittance Warmup', {
+                'attempt': self.warmup_attempts, 'retry': self.retry_warmup})
+            return False
+        if row['fcKid.phase'] != 1 or row['fcKid.reason']:
+            return False
+        if kid._fc_float(row['fcKid.yieldN']) != kid._yield_force(self.settings):
+            raise RuntimeError('Unexpected FC KID threshold after warmup')
+        self.fallback = self.retry_warmup = False
+        log_event('Level Coast Admittance Ready', {'attempt': self.warmup_attempts})
+        return True
 
     def recover(self, row, state, hover_ready, log_event):
         """Rebuild standby after a clipped motor request, never resume a failed contact."""
         if not self.recover_mixer or not self.fallback:
             return
-        # Only count consecutive, settled hover samples. A new contact while
-        # warming up keeps position control for that entire contact.
         now = time.time()
-        quiet = (hover_ready and math.hypot(*state['velocity']) < .08
-                 and math.hypot(*state['angular_velocity']) < .2
-                 and max(map(abs, state['attitude_rpy'][:2])) < math.radians(5)
-                 and all(7000 < state['motor_state'][f'motor.m{i}'] < 65535
-                         for i in range(1, 5)))
-        if not quiet:
-            self.quiet_since = None
-            return
-        stamp = state['time']
-        if self.quiet_since is None or not 0 < stamp - self.last_quiet <= .05:
-            self.quiet_since = stamp
-        self.last_quiet = stamp
-        if stamp - self.quiet_since < .1:
+        if not self._settled(state, hover_ready, .1):
             return
         mix, skew = self.logs.get_nearest_group_log_data(kid.MIX_GROUP, now)
         if (not mix or skew is None or not 0 <= skew < .1
@@ -194,13 +240,45 @@ class TranslationAdmittance:
         confirm_firmware_mode_parameters(
             self.cf.param, timeout_s=.15, expected={kid.MODE: 3, self.push_param: self.axis_code})
 
+    def _read_yield_count(self):
+        # The streaming flag clears at release. Read the persistent counter
+        # behind the confirmed push=0 write to include even a last-tick Yield.
+        param = self.cf.param
+        ready = Event()
+        reply = []
+
+        def updated(name, value):
+            if name == YIELD_COUNT:
+                reply.append(value)
+                ready.set()
+
+        param.add_update_callback(group='fcKid', name='yieldCnt', cb=updated)
+        try:
+            param.request_param_update(YIELD_COUNT)
+            if not ready.wait(.04):
+                raise RuntimeError('Missing FC KID takeover count after release')
+            return int(reply[0])
+        finally:
+            param.remove_update_callback(group='fcKid', name='yieldCnt', cb=updated)
+
     def release(self):
-        if self.push:
-            self.cf.param.set_value(self.push_param, '0')
-            confirm_firmware_mode_parameters(
-                self.cf.param, timeout_s=.15, expected={kid.MODE: 3, self.push_param: 0})
-            self.push = False
-            self.axis_code = 0
+        """Release the FC push and report whether this contact yielded."""
+        if not self.push:
+            yielded = self.yielded_before_abort
+            self.yielded_before_abort = False
+            return yielded
+        self.cf.param.set_value(self.push_param, '0')
+        confirm_firmware_mode_parameters(
+            self.cf.param, timeout_s=.15, expected={kid.MODE: 3, self.push_param: 0})
+        self.push = False
+        self.axis_code = 0
+        count = self._read_yield_count()
+        if count == self.yield_count:
+            return False
+        if count != (self.yield_count + 1) % 65536:
+            raise RuntimeError('Unexpected FC KID takeover count after release')
+        self.yield_count = count
+        return True
 
     def close(self):
         if self.enabled:

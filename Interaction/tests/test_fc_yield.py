@@ -24,23 +24,23 @@ class YieldTest(unittest.TestCase):
         self.delay_ms = 88
         self.callbacks = {}
         self.board = {'cpu.id0': 1704004, 'cpu.id1': 825577738, 'cpu.id2': 892548407,
-                      'system.selftestPassed': 1, 'fcKid.version': kid.YIELD_VERSION, 'fcKid.gateN': .025,
+                      'system.selftestPassed': 1, 'fcKid.gateN': .025,
                       'pushRender.pwmEnabled': 0, 'colAv.enable': 0, **kid.CAP_SETTINGS}
         fields = ('phase reason active forceN yieldN handV cmdV torqueNm clips yielded '
                   'comV padV residualN rateSq threshold phase reason handValid yieldMs '
                   'followWhy massG').split()
-        self.toc = dict.fromkeys([*fields, *kid.MIX_FIELDS])
-        self.cf = NS(log=NS(toc=NS(toc={'fcKid': self.toc})), param=self)
+        self.fields = dict.fromkeys([*fields, *kid.MIX_FIELDS])
+        self.toc = NS(toc={'fcKid': {}})
+        self.cf = NS(log=NS(toc=NS(toc={'fcKid': self.fields})), param=self)
         args = NS(interaction=True, orchestrated=True, drone_id='lb12', vicon=True,
                   controller_type='pid', skip_arm=False, skip_takeoff=False,
                   skip_landing=False, ground_test=False, droneless=False)
         self.c = NS(args=args, uri='usb://0', log_manager=self, cf=self.cf,
                     ll_commander=self, _safe_sleep=self.sleep)
         self.select(340)
-        for mock in (patch.object(kid, 'firmware_tag', return_value=kid.YIELD_TAG),
-                     patch.object(kid, 'time', NS(time=lambda: self.now, monotonic=lambda: self.now))):
-            mock.start()
-            self.addCleanup(mock.stop)
+        clock = patch.object(kid, 'time', NS(time=lambda: self.now, monotonic=lambda: self.now))
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def select(self, mass):
         self.c.mission = mission(mass)
@@ -133,16 +133,20 @@ class YieldTest(unittest.TestCase):
             kid.preflight(self.c)
         self.assertFalse(self.writes)
 
-    def test_preset_firmware_rejects_other_masses_before_writing(self):
-        self.board['fcKid.version'] = kid.PRESET_YIELD_VERSION
+    def test_mass_readback_mismatch_blocks_preflight(self):
         self.select(356)
-        with patch.object(kid, 'firmware_tag', return_value=kid.PRESET_YIELD_TAG):
-            with self.assertRaisesRegex(ValueError, 'update the FC firmware'):
+        confirm = kid.confirm_firmware_mode_parameters
+        original = self.set_value
+
+        def clamp(key, value):
+            original(key, '340' if key == kid.MASS_PARAM else value)
+
+        with patch.object(self, 'set_value', side_effect=clamp), patch.object(
+                kid, 'confirm_firmware_mode_parameters',
+                side_effect=lambda param, expected: confirm(param, expected=expected, timeout_s=.01)):
+            with self.assertRaisesRegex(RuntimeError, 'fcKid.massG'):
                 kid.preflight(self.c)
-            self.assertFalse(self.writes)
-            self.select(340)
-            kid.preflight(self.c)
-        self.assertEqual(self.writes, [(kid.MASS_PARAM, '340'), (kid.YIELD_PARAM, '0.356')])
+        self.assertFalse(self.c._fc_kid_preflight_passed)
 
     def test_old_yaml_new_firmware(self):
         self.c.mission['Interaction']['config']['fc_kid'] = {'controller':'admittance'}
@@ -150,18 +154,15 @@ class YieldTest(unittest.TestCase):
             kid.preflight(self.c)
         self.assertFalse(self.writes)
 
-    def test_old_dynamic_threshold_images_cannot_arm(self):
-        for tag in ('bolt-fcyld-26121408', 'bolt-fcyld-26121501'):
-            with patch.object(kid, 'firmware_tag', return_value=tag):
-                with self.assertRaisesRegex(RuntimeError, 'Unexpected LB12 firmware'):
-                    kid.preflight(self.c)
-        self.assertFalse(self.writes)
-        self.assertFalse(self.c._fc_kid_preflight_passed)
+    def test_unknown_build_with_yield_interface(self):
+        self.toc.toc['fcKid']['version'] = None
+        self.values['fcKid.version'] = '99'
+        self.select(356)
+        kid.preflight(self.c)
+        self.assertTrue(self.c._fc_kid_preflight_passed)
 
-    def test_wrong_image_or_partial_toc(self):
-        with patch.object(kid,'firmware_tag',return_value=kid.ACTIVE_BRAKE_TAG), self.assertRaises(RuntimeError):
-            kid.preflight(self.c)
-        del self.toc['yieldMs']
+    def test_partial_toc(self):
+        del self.fields['yieldMs']
         with self.assertRaises(RuntimeError):
             kid.preflight(self.c)
         self.assertFalse(self.writes)
@@ -179,7 +180,7 @@ class YieldTest(unittest.TestCase):
 
     def test_failed_readback_blocks_arm(self):
         with patch.object(kid, 'confirm_firmware_mode_parameters',
-                          side_effect=[{'fcKid.version': kid.YIELD_VERSION}, RuntimeError('no fresh reply')]) as read:
+                          side_effect=[{}, RuntimeError('no fresh reply')]) as read:
             with self.assertRaisesRegex(RuntimeError, 'no fresh reply'):
                 kid.preflight(self.c)
             setting = self.c.mission['Interaction']['config']['fc_kid']['yield_threshold_n']
@@ -215,7 +216,7 @@ class YieldTest(unittest.TestCase):
         settings = self.c.mission['Interaction']['config']['fc_kid']
         settings['yield_threshold_n'] = .356
         with patch.object(kid, 'confirm_firmware_mode_parameters',
-                          side_effect=[{'fcKid.version': kid.YIELD_VERSION},{kid.YIELD_PARAM:.3561}]):
+                          side_effect=[{},{kid.YIELD_PARAM:.3561}]):
             with self.assertRaisesRegex(RuntimeError, 'readback mismatch'):
                 kid.preflight(self.c)
         self.assertFalse(self.c._fc_kid_preflight_passed)

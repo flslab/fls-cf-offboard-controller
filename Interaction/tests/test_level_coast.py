@@ -329,6 +329,63 @@ class LevelCoastStateTests(unittest.TestCase):
 
 
 class LevelCoastLoopTests(unittest.TestCase):
+    def test_preheat_waits_for_stable_hover_then_retries_before_any_contact(self):
+        control, commands, phases, end = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            duration=.45, warmup_timeouts=1, speed_fn=lambda t: 0.,
+            yaw_rate_fn=lambda t: 18. if t < -.16 else 0.,
+            vicon_velocity_fn=lambda t: [0., 0., .15 if t < -.05 else 0.],
+            vicon_unavailable_fn=lambda t: .04 <= t < .07,
+            pressed_fn=lambda t: .10 <= t < .22 or .33 <= t < .41 or .90 <= t < .99)
+        stages = control.admittance_stages
+        self.assertEqual([s for _, s in stages], ['standby', 'standby', 'begin', 'release', 'close'])
+        self.assertGreaterEqual(stages[0][0], .27)
+        self.assertGreaterEqual(stages[1][0] - stages[0][0], .30)
+        self.assertGreaterEqual(stages[2][0], .90)
+        self.assertEqual(phases[0]['phase'], 'ready')
+        self.assertGreaterEqual(end, stages[1][0] + .45)
+        self.assertTrue(all(name == 'send_position_setpoint' and args[:3] == (0., 0., 1.)
+                            for t, name, args in commands if t < .90))
+        events = [call.args[0] for call in control._log_event.call_args_list]
+        self.assertEqual(events.count('Level Coast Admittance Warmup'), 2)
+        self.assertEqual(events.count('Level Coast Admittance Aborted'), 1)
+        self.assertLess(events.index('Level Coast Admittance Ready'), events.index('Level Coast Started'))
+        self.assertLess(events.index('Level Coast Started'), events.index('Level Coast Detection Rearmed'))
+
+    def test_no_preheat_from_onboard_hover_with_lost_vicon(self):
+        control, _, phases, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            fault='vicon_timeout', vicon_unavailable_fn=lambda t: True)
+        self.assertEqual([s for _, s in control.admittance_stages], ['close'])
+        self.assertEqual(phases, [])
+
+    def test_subthreshold_release_retains_original_target_and_skips_curve(self):
+        for estimator in ('detect', 'release'):
+            with self.subTest(estimator=estimator):
+                control, commands, phases, _ = self.run_scenario(
+                    'model', command_mode='admittance', coast_command_mode='scurve',
+                    estimator_switch_at=estimator, grace_start='release', grace_time=0.,
+                    force_direction_fn=lambda _: [0., 1., 0.],
+                    position_fn=lambda t: [0., .25 if t > .10 else 0., 1.],
+                    pressed_fn=lambda t: .08 <= t < .16, yield_results=[False])
+                released, = [p for p in phases if p['previous'] == 'contact']
+                self.assertEqual(released['command_mode'], 'position_hold')
+                self.assertEqual(released['hold_position_m'], [0., 0., 1.])
+                self.assertEqual(control.curve_clock['releases'], [])
+                self.assertEqual(control.curve_clock['requested'], 2)
+                self.assertTrue(all(args[:3] == (0., 0., 1.) for t, name, args in commands
+                                    if t > .18 and name == 'send_position_setpoint'))
+
+    def test_only_yielded_push_dispatches_scurve(self):
+        control, _, phases, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            grace_start='release', grace_time=.03, yield_results=[False, True],
+            force_direction_fn=lambda _: [0., 1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16 or .26 <= t < .34)
+        self.assertEqual([p['phase'] for p in phases if p['previous'] == 'contact'],
+                         ['grace', 'coast'])
+        self.assertEqual(len(control.curve_clock['releases']), 1)
+
     def test_xy_admittance_changes_axis_after_release(self):
         control, _, _, _ = self.run_scenario(
             'model', command_mode='admittance', coast_command_mode='scurve',
@@ -356,7 +413,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                 control.curve_clock['releases'], strict=True):
             self.assertLessEqual(release_time, dispatch_time)
 
-    def test_mixer_abort_does_not_retry_during_coast_preemption(self):
+    def test_mixer_abort_before_yield_and_fallback_both_keep_hold(self):
         control, commands, phases, _ = self.run_scenario(
             'model', command_mode='admittance', coast_command_mode='scurve',
             grace_start='release', grace_time=.03, scurve_completion_s=.30,
@@ -364,8 +421,8 @@ class LevelCoastLoopTests(unittest.TestCase):
             pressed_fn=lambda t: .08 <= t < .16 or .26 <= t < .34,
             mixer_abort=True)
         self.assertEqual(len(control.admittance_codes), 1)
-        self.assertEqual(len(control.curve_clock['releases']), 2)
-        self.assertEqual([p['phase'] for p in phases].count('contact'), 2)
+        self.assertEqual(len(control.curve_clock['releases']), 0)
+        self.assertEqual([p['phase'] for p in phases].count('contact'), 1)
         events = [c.args[0] for c in control._log_event.call_args_list]
         self.assertEqual(events.count('Level Coast Admittance Aborted'), 1)
         self.assertIn('Level Coast Duration Completed', events)
@@ -381,7 +438,7 @@ class LevelCoastLoopTests(unittest.TestCase):
             pressed_fn=lambda t: .08 <= t < .16 or 1.1 <= t < 1.25,
             mixer_abort=True)
         self.assertEqual(control.admittance_codes, [9001, 9001])
-        self.assertEqual(len(control.curve_clock['releases']), 2)
+        self.assertEqual(len(control.curve_clock['releases']), 1)
         events = [c.args[0] for c in control._log_event.call_args_list]
         for label in ('Aborted', 'Rewarming', 'Restored'):
             self.assertEqual(events.count('Level Coast Admittance ' + label), 1)
@@ -1223,7 +1280,8 @@ class LevelCoastLoopTests(unittest.TestCase):
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
                      initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None,
-                     push_mass_kg=None, push_assist_limit=None, pwm_replay_options=None, mixer_abort=False):
+                     push_mass_kg=None, push_assist_limit=None, pwm_replay_options=None, mixer_abort=False,
+                     yield_results=None, warmup_timeouts=0):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1270,7 +1328,8 @@ class LevelCoastLoopTests(unittest.TestCase):
         if impulse_edge is not None:
             config['wrench_interaction']['firmware_auto_brake']['impulse_stop'] = {'endpoint_tracking': True}
         original = copy.deepcopy(config)
-        clock = {'t': 0.}
+        # Give the initial hover dwell its own time before scripted contacts.
+        clock = {'t': -.30 if command_mode == 'admittance' else 0.}
         control = InteractionsControl.__new__(InteractionsControl)
         control.drone_id = 'lb11'
         control.ctrl_rate = 100
@@ -1283,52 +1342,58 @@ class LevelCoastLoopTests(unittest.TestCase):
         if command_mode == 'admittance':
             from Interaction.translation_admittance import TranslationAdmittance
             stages = control.admittance_stages = []
-            admittance = SimpleNamespace(settings=config['level_coast']['admittance'], push=False, fallback=False)
+            admittance = TranslationAdmittance(control.cf, None, config['level_coast']['admittance'])
 
             def admittance_event(event, push):
                 stages.append((clock['t'], event))
                 if event == 'release' and curve_fault == 'admittance_release':
                     raise RuntimeError('release not confirmed')
                 admittance.push = push
-            admittance.standby = lambda: admittance_event('standby', False)
+            def standby():
+                admittance.enabled = True
+                admittance_event('standby', False)
+            admittance.standby = standby
             control.admittance_codes = []
             def begin_admittance():
                 control.admittance_codes.append(admittance.axis_code)
                 admittance_event('begin', True)
             admittance.begin = begin_admittance
-            admittance.release = lambda: admittance_event('release', False)
+            def release_admittance():
+                if not admittance.push:
+                    return TranslationAdmittance.release(admittance)
+                admittance_event('release', False)
+                return True if yield_results is None else yield_results.pop(0)
+            admittance.release = release_admittance
             admittance.close = lambda: admittance_event('close', False)
-            admittance.sample = lambda: {'fcKid.phase': 2 if admittance.push else 1}
+            warm = []
+            def sample():
+                if mixer_abort and admittance.push and len(control.admittance_codes) == 1:
+                    return {'fcKid.phase': 5, 'fcKid.reason': 5, 'fcKid.active': 0}
+                ready = admittance.enabled and (not warm or clock['t']-warm[0] >= .30)
+                if admittance.enabled and admittance.warmup_attempts <= warmup_timeouts:
+                    if clock['t'] - stages[-1][0] >= .10:
+                        return {'fcKid.phase': 5, 'fcKid.reason': 7, 'fcKid.active': 0}
+                    ready = False
+                return {'fcKid.phase': 2 if admittance.push else int(ready),
+                        'fcKid.active': int(admittance.push), 'fcKid.reason': 0,
+                        'fcKid.yieldN': .356 if admittance.enabled else 0.}
+            admittance.sample = sample
+            def abort(row, log_event, phase):
+                with patch('Interaction.translation_admittance.confirm_firmware_mode_parameters'):
+                    TranslationAdmittance.handle_abort(admittance, row, log_event, phase)
+            admittance.handle_abort = abort
             if mixer_abort:
-                admittance.cf = control.cf
-                admittance.enabled = True
-                warm = []
-                def sample():
-                    if admittance.push and len(control.admittance_codes) == 1:
-                        return {'fcKid.phase': 5, 'fcKid.reason': 5, 'fcKid.active': 0}
-                    ready = admittance.enabled and (not warm or clock['t']-warm[0] >= .30)
-                    return {'fcKid.phase': 2 if admittance.push else int(ready),
-                            'fcKid.active': int(admittance.push), 'fcKid.reason': 0,
-                            'fcKid.yieldN': .356 if admittance.enabled else 0.}
                 def mix(group, now):
                     return {'time': now, 'fcKid.massG': 356 if warm else 0,
                             'fcKid.mixFault': 0 if warm else 3, 'fcKid.mixMotor': 1,
                             'fcKid.faultUs': 0 if warm else 12345}, 0.
-                def abort(row, log_event, phase):
-                    with patch('Interaction.translation_admittance.confirm_firmware_mode_parameters'):
-                        TranslationAdmittance.handle_abort(admittance, row, log_event, phase)
                 def recover(row, state, phase, log_event):
                     with patch('Interaction.translation_admittance.confirm_firmware_mode_parameters'):
                         TranslationAdmittance.recover(admittance, row, state, phase, log_event)
                     if admittance.enabled and not warm:
                         warm.append(clock['t'])
                 admittance.logs = SimpleNamespace(get_nearest_group_log_data=mix)
-                admittance.sample = sample
-                admittance.handle_abort = abort
                 admittance.recover = recover
-            admittance.push_param = 'fcKid.pushXY'
-            admittance.select_direction = lambda direction, yaw: (
-                TranslationAdmittance.select_direction(admittance, direction, yaw))
             control.cf._translation_admittance = admittance
         mass_telemetry = nullcontext()
         if push_mass_kg is not None:
@@ -1485,7 +1550,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                 t = .6
             if t in duplicate_times:
                 t = round(t - .01, 6)
-            if t < state_delay:
+            if state_delay and t < state_delay:
                 return None
             speed = .12 if .08 <= t < .3 or .52 <= t < .66 else .02 if t >= .3 else 0.
             if speed_fn is not None:

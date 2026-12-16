@@ -308,7 +308,7 @@ class LevelCoastCycle:
     def update(self, position, velocity, now, *, armed=False, started=False, released=False,
                interaction_direction=None, interaction_direction_source=None,
                stop_velocity=None, curve_completed=False, curve_hold_position=None,
-               capture_completed=False, capture_hold_position=None):
+               capture_completed=False, capture_hold_position=None, retain_hold=False):
         previous = self.phase
         handoff_velocity = velocity if stop_velocity is None else stop_velocity
         delay_finished = (self.delay_pending
@@ -328,11 +328,12 @@ class LevelCoastCycle:
             self.delay_pending = self.detection_to_ori_delay_s > 0
             self._lock_interaction_direction(interaction_direction, interaction_direction_source, velocity)
         elif self.phase == 'contact' and released:
-            if not self.coasting_enabled:
+            if retain_hold or not self.coasting_enabled:
                 # All detectors expose their confirmed end as released. For
                 # velocity detection this requires its low-speed dwell, not
                 # merely a force release or the coast stop-speed threshold.
-                self.hold_position[:2] = np.asarray(position)[:2]
+                if not retain_hold:
+                    self.hold_position[:2] = np.asarray(position)[:2]
                 self.delay_pending = False
                 self.grace_started = now
                 self.phase = ('ready' if self.grace_start == 'release'
@@ -416,7 +417,8 @@ def run_level_coast(owner, config):
         if admittance is None or admittance.settings != options['admittance']:
             raise RuntimeError('FC translation admittance was not configured before takeoff')
     admittance_contact = False
-    admittance_ready_once = False
+    vicon_missing_since = None
+    warmup_deadline = None
     push_force = options.get('push_force_rendering')
     if push_force is not None and getattr(owner.cf, '_push_force_rendering', None) != push_force:
         raise RuntimeError('FC push rendering was not configured before takeoff')
@@ -627,10 +629,28 @@ def run_level_coast(owner, config):
             pot_contact.reset()
             pot_release.disarm()
 
+    def verified_hover(state, now):
+        """Require independent motion evidence before starting the FC bias fit."""
+        nonlocal vicon_missing_since
+        if cycle.phase not in ('prepare', 'ready', 'grace') or command_mode != 'position_hold':
+            return False
+        try:
+            position, velocity, _, _ = owner._vicon_motion_reference_for_onboard_state(
+                state, max_time_skew_s=options['position_handoff']['max_vicon_skew_s'])
+        except ViconMotionUnavailable:
+            if vicon_missing_since is None:
+                vicon_missing_since = now
+            if now - vicon_missing_since >= safety['max_frame_age_s']:
+                raise
+            return False
+        vicon_missing_since = None
+        return (np.linalg.norm(position - cycle.hold_position) < .10
+                and np.linalg.norm(velocity) < .08
+                and (selector is None or selector.ready(now)))
+
     try:
         if admittance is not None:
             send()
-            admittance.standby()
         print('[interaction] startup', flush=True)
         while start is None or time.monotonic() - start < options['duration_s']:
             owner._safe_sleep(0.)  # Sticky battery and operator abort checks.
@@ -687,17 +707,18 @@ def run_level_coast(owner, config):
             if selector is not None:
                 selector.ready(sample_now)  # Check pending-switch failures on every sample.
             admittance_sample = admittance.sample() if admittance is not None else None
-            if (admittance_sample is not None and (not admittance.fallback or admittance.enabled)
+            if (admittance_sample is not None and admittance.enabled
                     and admittance_sample['fcKid.phase'] == 5):
                 admittance.handle_abort(admittance_sample, owner._log_event, cycle.phase)
                 admittance_contact = False
                 if command_mode == 'firmware_admittance':
                     command_mode = 'position_hold'
-            admittance_ready = (admittance_sample is None or admittance.fallback
-                                or admittance_sample['fcKid.phase'] == 1)
-            admittance_ready_once = admittance_ready_once or admittance_ready
-            if not admittance_ready_once and sample_now >= startup_deadline:
-                raise RuntimeError('FC translation admittance did not reach standby')
+            waiting_for_kid = admittance is not None and (start is None or admittance.retry_warmup)
+            settled = verified_hover(state, sample_now) if waiting_for_kid else False
+            admittance_ready = (admittance is None or (
+                not waiting_for_kid and admittance.enabled and not admittance.fallback
+                and admittance_sample['fcKid.phase'] == 1 and not admittance_sample['fcKid.active']
+                and not admittance_sample['fcKid.reason']))
             enabled = cycle.detection_enabled(sample_now)
             if cycle.phase != 'contact':
                 enabled = enabled and admittance_ready
@@ -724,6 +745,21 @@ def run_level_coast(owner, config):
                 send()
                 owner._safe_sleep(dt)
                 continue
+            if waiting_for_kid:
+                # The startup timeout for telemetry remains independent. Bound
+                # the entire initial fit and its retries, not each new attempt.
+                if start is None:
+                    if warmup_deadline is None:
+                        warmup_deadline = sample_now + max(
+                            safety['startup_timeout_s'], pipeline.config['bias_calibration_timeout_s'])
+                    if sample_now >= warmup_deadline:
+                        raise RuntimeError('FC translation admittance did not reach standby')
+                admittance_ready = admittance.warmup(
+                    admittance_sample, state, settled, owner._log_event)
+                if start is None and not admittance_ready:
+                    send()
+                    owner._safe_sleep(dt)
+                    continue
             if start is None:
                 start = time.monotonic()
                 owner._log_event('Level Coast Started', options)
@@ -919,19 +955,24 @@ def run_level_coast(owner, config):
                     owner._log_event('Impulse Position Correction Started', impulse_correction)
                 else:
                     impulse_capture_goal = curve_hold
+            retain_hold = False
+            if admittance is not None and previous == 'contact' and released:
+                # Release FC authority before dispatching any coast command.
+                # A contact alone does not authorize a new hover point.
+                retain_hold = not admittance.release()
+                admittance_contact = False
+                if retain_hold:
+                    owner._log_event('Level Coast Hold Retained', {
+                        'reason': 'no_yield', 'hold_position_m': cycle.hold_position.tolist()})
             changed = cycle.update(
                 state['position'], state['velocity'], sample_now,
                 armed=gate.armed and yaw_ready and hover_ready and admittance_ready,
-                started=started, released=released,
+                started=started, released=released, retain_hold=retain_hold,
                 interaction_direction=direction, interaction_direction_source=direction_source,
                 stop_velocity=stop_velocity, curve_completed=curve_completed,
                 curve_hold_position=curve_hold)
             if admittance is not None and changed:
-                if previous == 'contact':
-                    # Confirm FC horizontal authority is released before any coast command.
-                    admittance.release()
-                    admittance_contact = False
-                elif cycle.phase == 'contact':
+                if cycle.phase == 'contact':
                     admittance_contact = not admittance.fallback and admittance.select_direction(
                         cycle.interaction_direction_xy, float(state['attitude_rpy'][2]))
                     if not admittance_contact:
@@ -997,7 +1038,7 @@ def run_level_coast(owner, config):
                             'estimator_switch_at': options['estimator_switch_at']})
                         print(f'[interaction] estimator: {3 if use_contact_estimator else 2} (detect)', flush=True)
                 elif (switch_estimators and changed and previous == 'contact'
-                      and not options['coasting_enabled']):
+                      and (retain_hold or not options['coasting_enabled'])):
                     # Issue the hold packet in this same iteration. Restore the
                     # default estimator asynchronously, without adding a coast
                     # interval or waiting to start position control.
@@ -1237,10 +1278,10 @@ def run_level_coast(owner, config):
             if released:
                 detection_was_enabled = False  # Also rearm when grace is zero.
             send()
-            if admittance is not None and admittance.fallback:
+            if admittance is not None and admittance.recover_mixer:
                 # A completed reverse handoff can still be oscillating.
-                settled = (cycle.phase == 'ready' and command_mode == 'position_hold'
-                           and (selector is None or selector.ready(sample_now)))
+                settled = (cycle.phase in ('prepare', 'ready')
+                           and verified_hover(state, sample_now))
                 if settled and handoff is not None and handoff.active:
                     settled = (handoff.complete and handoff.anchor is not None
                                and np.linalg.norm(motion_position[:2] - handoff.anchor[:2]) <= .025
