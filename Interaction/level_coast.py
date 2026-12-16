@@ -687,7 +687,14 @@ def run_level_coast(owner, config):
             if selector is not None:
                 selector.ready(sample_now)  # Check pending-switch failures on every sample.
             admittance_sample = admittance.sample() if admittance is not None else None
-            admittance_ready = admittance_sample is None or admittance_sample['fcKid.phase'] == 1
+            if (admittance_sample is not None and not admittance.fallback
+                    and admittance_sample['fcKid.phase'] == 5):
+                admittance.handle_abort(admittance_sample, owner._log_event, cycle.phase)
+                admittance_contact = False
+                if command_mode == 'firmware_admittance':
+                    command_mode = 'position_hold'
+            admittance_ready = (admittance_sample is None or admittance.fallback
+                                or admittance_sample['fcKid.phase'] == 1)
             admittance_ready_once = admittance_ready_once or admittance_ready
             if not admittance_ready_once and sample_now >= startup_deadline:
                 raise RuntimeError('FC translation admittance did not reach standby')
@@ -925,11 +932,13 @@ def run_level_coast(owner, config):
                     admittance.release()
                     admittance_contact = False
                 elif cycle.phase == 'contact':
-                    admittance_contact = admittance.select_direction(
+                    admittance_contact = not admittance.fallback and admittance.select_direction(
                         cycle.interaction_direction_xy, float(state['attitude_rpy'][2]))
                     if not admittance_contact:
                         owner._log_event('Level Coast Admittance Skipped', {
-                            'reason': 'outside_body_positive_y' if admittance.push_param == 'fcKid.push' else 'invalid_push_direction',
+                            'reason': ('admittance_disabled' if admittance.fallback else
+                                       'outside_body_positive_y' if admittance.push_param == 'fcKid.push'
+                                       else 'invalid_push_direction'),
                             'interaction_direction_xy': cycle.stop_status(state['velocity'])[
                                 'interaction_direction_xy'],
                         })

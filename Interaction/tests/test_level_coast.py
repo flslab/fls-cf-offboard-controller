@@ -356,6 +356,22 @@ class LevelCoastLoopTests(unittest.TestCase):
                 control.curve_clock['releases'], strict=True):
             self.assertLessEqual(release_time, dispatch_time)
 
+    def test_mixer_abort_continues_detection_without_retrying_kid(self):
+        control, commands, phases, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            grace_start='release', grace_time=.03, scurve_completion_s=.30,
+            force_direction_fn=lambda _: [0., 1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16 or .26 <= t < .34,
+            mixer_abort=True)
+        self.assertEqual(len(control.admittance_codes), 1)
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+        self.assertEqual([p['phase'] for p in phases].count('contact'), 2)
+        events = [c.args[0] for c in control._log_event.call_args_list]
+        self.assertEqual(events.count('Level Coast Admittance Aborted'), 1)
+        self.assertIn('Level Coast Duration Completed', events)
+        self.assertTrue(any(.11 < t < .15 and name == 'send_position_setpoint'
+                            for t,name,_ in commands))
+
     def test_unconfirmed_admittance_release_prevents_scurve_dispatch(self):
         control, _, _, _ = self.run_scenario(
             'model', command_mode='admittance', coast_command_mode='scurve',
@@ -1191,7 +1207,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                      coasting_enabled=None, handoff_options=None, release_rejection=None,
                      release_rejection_delay_s=0., smooth_hover_transition=None,
                      initial_motion_options=None, vicon_unavailable_fn=None, impulse_edge=None,
-                     push_mass_kg=None, push_assist_limit=None, pwm_replay_options=None):
+                     push_mass_kg=None, push_assist_limit=None, pwm_replay_options=None, mixer_abort=False):
         config = configuration(detector)
         config['record_potentiometer'] = record_potentiometer
         config['duration'] = duration
@@ -1251,7 +1267,7 @@ class LevelCoastLoopTests(unittest.TestCase):
         if command_mode == 'admittance':
             from Interaction.translation_admittance import TranslationAdmittance
             stages = control.admittance_stages = []
-            admittance = SimpleNamespace(settings=config['level_coast']['admittance'], push=False)
+            admittance = SimpleNamespace(settings=config['level_coast']['admittance'], push=False, fallback=False)
 
             def admittance_event(event, push):
                 stages.append((clock['t'], event))
@@ -1267,6 +1283,14 @@ class LevelCoastLoopTests(unittest.TestCase):
             admittance.release = lambda: admittance_event('release', False)
             admittance.close = lambda: admittance_event('close', False)
             admittance.sample = lambda: {'fcKid.phase': 2 if admittance.push else 1}
+            if mixer_abort:
+                admittance.cf = control.cf
+                admittance.sample = lambda: ({'fcKid.phase': 5, 'fcKid.reason': 5, 'fcKid.active': 0}
+                                             if admittance.push else {'fcKid.phase': 0 if admittance.fallback else 1})
+                def abort(row, log_event, phase):
+                    with patch('Interaction.translation_admittance.confirm_firmware_mode_parameters'):
+                        TranslationAdmittance.handle_abort(admittance, row, log_event, phase)
+                admittance.handle_abort = abort
             admittance.push_param = 'fcKid.pushXY'
             admittance.select_direction = lambda direction, yaw: (
                 TranslationAdmittance.select_direction(admittance, direction, yaw))

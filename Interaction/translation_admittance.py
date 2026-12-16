@@ -33,11 +33,14 @@ def check_launch(owner):
 
 
 def mission_logs(cf, selected):
-    # Use the 2 ms FC KID block for the force trace and yield timing.
-    fast = kid.log_blocks(cf)[kid.GROUP]
+    # The existing Pi detector keeps its IMU and position logging rates.
+    # The mixer snapshot stays latched after mode=0. Keep it separate so
+    # the 50 ms diagnostics never block or get mistaken for the fault sample.
+    blocks = kid.log_blocks(cf)
+    fast = blocks[kid.GROUP]
     if 'fcKid.yielded' not in fast:
         raise RuntimeError('translation admittance requires FC KID yield telemetry')
-    return {**selected, kid.GROUP: fast}
+    return {**selected, kid.MIX_GROUP: blocks[kid.MIX_GROUP], kid.GROUP: fast}
 
 
 class TranslationAdmittance:
@@ -45,6 +48,7 @@ class TranslationAdmittance:
         self.cf = cf
         self.logs = logs
         self.settings = settings
+        self.fallback = False
         self.enabled = False
         self.push = False
         self.push_param = kid.XY_PUSH_PARAM
@@ -66,14 +70,35 @@ class TranslationAdmittance:
             self.cf.param, timeout_s=.25, expected={kid.MODE: 3, self.push_param: 0})
 
     def sample(self):
-        if (int(self.cf.param.get_value(kid.MODE)) != 3
+        expected_mode = 0 if self.fallback else 3
+        if (int(self.cf.param.get_value(kid.MODE)) != expected_mode
                 or int(self.cf.param.get_value(self.push_param)) != (self.axis_code if self.push else 0)):
             raise RuntimeError('FC translation admittance authority changed during the mission')
         row = kid.fresh(self.logs, kid.GROUP)
-        if row['fcKid.phase'] == 5:
-            code = row['fcKid.reason']
-            raise RuntimeError(f'FC KID admittance aborted ({code}: {kid.STOP_REASONS.get(code, "unknown")})')
+        if self.fallback and (row['fcKid.active'] or row['fcKid.phase'] not in (0, 5)):
+            raise RuntimeError('Unexpected FC KID activity after position fallback')
         return row
+
+    def handle_abort(self, row, log_event, phase):
+        code = row['fcKid.reason']
+        reason = {8: 'reserved', 9: 'CoM speed limit', 10: 'angular speed limit'}.get(
+            code, kid.STOP_REASONS.get(code, 'unknown'))
+        details = {'reason_code': code, 'reason': reason, 'phase': phase,
+                   'push': self.push, 'axis_code': self.axis_code, 'sample': dict(row)}
+        log_event('Level Coast Admittance Aborted', details)
+        kid.LOG.warning('FC KID aborted (%s: %s), phase=%s', code, reason, phase)
+        if row.get('fcKid.active') != 0 or code == 4 or code not in kid.STOP_REASONS or code == 8:
+            raise RuntimeError(f'Cannot confirm safe position fallback ({code}: {reason})')
+        # The firmware latches an abort until mode=0. Never retry the push.
+        self.cf.param.set_value(self.push_param, '0')
+        self.cf.param.set_value(kid.MODE, '0')
+        confirm_firmware_mode_parameters(
+            self.cf.param, timeout_s=.04, expected={kid.MODE: 0, self.push_param: 0})
+        self.enabled = self.push = False
+        self.axis_code = 0
+        self.fallback = True
+        log_event('Level Coast Admittance Disabled', {
+            'reason_code': code, 'contact_command': 'position_hold', 'until': 'mission_end'})
 
     def select_direction(self, direction, yaw):
         """Latch body azimuth on contact. Zero releases, 1..36000 encode centidegrees."""
@@ -96,7 +121,7 @@ class TranslationAdmittance:
         return True
 
     def begin(self):
-        if self.push or not self.axis_code:
+        if self.fallback or self.push or not self.axis_code:
             raise RuntimeError('missing or already active push direction')
         self.push = True
         self.cf.param.set_value(self.push_param, str(self.axis_code))

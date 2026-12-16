@@ -53,3 +53,39 @@ class TranslationXYTests(unittest.TestCase):
                 self.a.select_direction((0,1),0)
             self.a.release()
             self.a.cf.param.set_value.assert_called_with('fcKid.pushXY','0')
+
+    @patch('Interaction.translation_admittance.confirm_firmware_mode_parameters')
+    def test_abort_requires_confirmed_inactive_kid(self, confirm):
+        for code in [1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13]:
+            with self.subTest(code=code):
+                a = TranslationAdmittance(Mock(), Mock(), {})
+                a.enabled = a.push = True
+                a.axis_code = 9001
+                event = Mock()
+                row = {'fcKid.phase': 5, 'fcKid.reason': code, 'fcKid.active': 0}
+                a.handle_abort(row, event, 'contact')
+                self.assertEqual(event.call_args_list[0].args[1]['sample'], row)
+                self.assertTrue(a.fallback)
+                self.assertFalse(a.push)
+                self.assertEqual(confirm.call_args.kwargs['expected'], {kid.MODE: 0, kid.XY_PUSH_PARAM: 0})
+                with self.assertRaises(RuntimeError):
+                    a.begin()
+                a.cf.param.get_value.return_value = '0'
+                with patch.object(kid, 'fresh', return_value=row):
+                    self.assertEqual(a.sample(), row)
+                with patch.object(kid, 'fresh', return_value={'fcKid.phase': 2, 'fcKid.active': 1}):
+                    with self.assertRaises(RuntimeError):
+                        a.sample()
+
+    @patch('Interaction.translation_admittance.confirm_firmware_mode_parameters')
+    def test_uncertain_abort_still_stops(self, confirm):
+        for code, active in [(4, 0), (5, 1), (8, 0), (99, 0)]:
+            event = Mock()
+            with self.assertRaises(RuntimeError):
+                self.a.handle_abort({'fcKid.reason': code, 'fcKid.active': active}, event, 'contact')
+            event.assert_called_once()
+        confirm.assert_not_called()
+        confirm.side_effect = RuntimeError('mode timeout')
+        with self.assertRaisesRegex(RuntimeError, 'mode timeout'):
+            self.a.handle_abort({'fcKid.reason': 5, 'fcKid.active': 0}, Mock(), 'contact')
+        self.assertFalse(self.a.fallback)
