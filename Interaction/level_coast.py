@@ -687,7 +687,7 @@ def run_level_coast(owner, config):
             if selector is not None:
                 selector.ready(sample_now)  # Check pending-switch failures on every sample.
             admittance_sample = admittance.sample() if admittance is not None else None
-            if (admittance_sample is not None and not admittance.fallback
+            if (admittance_sample is not None and (not admittance.fallback or admittance.enabled)
                     and admittance_sample['fcKid.phase'] == 5):
                 admittance.handle_abort(admittance_sample, owner._log_event, cycle.phase)
                 admittance_contact = False
@@ -1237,6 +1237,15 @@ def run_level_coast(owner, config):
             if released:
                 detection_was_enabled = False  # Also rearm when grace is zero.
             send()
+            if admittance is not None and admittance.fallback:
+                # A completed reverse handoff can still be oscillating.
+                settled = (cycle.phase == 'ready' and command_mode == 'position_hold'
+                           and (selector is None or selector.ready(sample_now)))
+                if settled and handoff is not None and handoff.active:
+                    settled = (handoff.complete and handoff.anchor is not None
+                               and np.linalg.norm(motion_position[:2] - handoff.anchor[:2]) <= .025
+                               and np.linalg.norm(stop_velocity[:2]) < .08)
+                admittance.recover(admittance_sample, state, settled, owner._log_event)
             owner.log_manager.add_log_entry('wrench_observer', {
                 'time': now, 'behavior': 'level_coast', 'phase': cycle.phase,
                 'state_time': state['time'], 'position_m': state['position'].tolist(),

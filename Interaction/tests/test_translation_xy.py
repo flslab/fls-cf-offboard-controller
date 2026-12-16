@@ -89,3 +89,83 @@ class TranslationXYTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'mode timeout'):
             self.a.handle_abort({'fcKid.reason': 5, 'fcKid.active': 0}, Mock(), 'contact')
         self.assertFalse(self.a.fallback)
+
+class MixerRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = 1000.
+        for target, value in [
+                ('time.time', lambda: self.clock),
+                ('confirm_firmware_mode_parameters', None)]:
+            patcher = patch('Interaction.translation_admittance.' + target, side_effect=value)
+            self.addCleanup(patcher.stop)
+            self.confirm = patcher.start()
+        self.a = TranslationAdmittance(Mock(), Mock(), dict(target_mass_g=356, yield_threshold_n=.356))
+        self.a.push = self.a.enabled = True
+        self.log = Mock()
+        self.a.handle_abort({'fcKid.phase': 5, 'fcKid.reason': 5, 'fcKid.active': 0},
+                            self.log, 'contact')
+        self.a.cf.param.set_value.reset_mock()
+        self.row = {'fcKid.phase': 0, 'fcKid.reason': 0, 'fcKid.active': 0, 'fcKid.yieldN': 0.}
+        self.mix = {'fcKid.mixFault': 3, 'fcKid.mixMotor': 1, 'fcKid.faultUs': 25010483,
+                    kid.MASS_PARAM: 0}
+        self.state = dict(velocity=[0.]*3, angular_velocity=[0.]*3, attitude_rpy=[0.]*3,
+                          motor_state={f'motor.m{i}': 35000 for i in range(1, 5)})
+
+    def ticks(self, count, hover=True, age=.005):
+        for _ in range(count):
+            self.clock += .02
+            self.state['time'] = self.clock
+            self.a.logs.get_nearest_group_log_data.return_value = (
+                dict(self.mix, time=self.clock-age), age)
+            self.a.recover(self.row, self.state, hover, self.log)
+
+    def test_only_new_contact_after_confirmed_warmup(self):
+        self.ticks(12, hover=False)
+        self.state['motor_state']['motor.m1'] = 7000
+        self.ticks(12)
+        self.state['motor_state']['motor.m1'] = 36000
+        self.ticks(12, age=.15)
+        self.a.cf.param.set_value.assert_not_called()
+        self.ticks(1)
+        self.a.cf.param.set_value.assert_called_once_with(kid.MODE, '3')
+        self.assertEqual(self.confirm.call_args.kwargs['expected'][kid.XY_PUSH_PARAM], 0)
+        self.assertTrue(self.a.fallback)
+        self.mix.update({'fcKid.mixFault': 0, 'fcKid.faultUs': 0, kid.MASS_PARAM: 356})
+        self.row['fcKid.yieldN'] = .356
+        self.ticks(16)
+        self.assertTrue(self.a.fallback)
+        self.row['fcKid.phase'] = 1
+        self.ticks(8, hover=False)
+        self.assertTrue(self.a.fallback)
+        self.ticks(8)
+        self.assertFalse(self.a.fallback)
+        self.assertFalse(self.a.push)
+        self.a.cf.param.set_value.assert_called_once_with(kid.MODE, '3')
+        self.assertTrue(self.a.select_direction((1, 0), 0))
+        self.a.begin()
+        self.a.cf.param.set_value.assert_called_with(kid.XY_PUSH_PARAM, '1')
+
+    def test_non_range_fault_stays_in_fallback(self):
+        self.mix['fcKid.mixFault'] = 7
+        self.ticks(10)
+        self.a.cf.param.set_value.assert_not_called()
+        self.assertTrue(self.a.fallback)
+        self.assertFalse(self.a.recover_mixer)
+
+    def test_wrong_mass_prevents_recovery(self):
+        self.mix['fcKid.mixFault'] = 4
+        self.ticks(8)
+        self.row.update({'fcKid.phase': 1, 'fcKid.yieldN': .356})
+        self.mix.update({'fcKid.mixFault': 0, 'fcKid.faultUs': 0, kid.MASS_PARAM: 178})
+        self.ticks(20)
+        self.assertTrue(self.a.fallback)
+        self.assertFalse(self.a.recover_mixer)
+
+    def test_unconfirmed_mode_does_not_grant_authority(self):
+        self.confirm.side_effect = RuntimeError('timeout')
+        with self.assertRaisesRegex(RuntimeError, 'timeout'):
+            self.ticks(8)
+        self.assertTrue(self.a.fallback)
+        self.assertFalse(self.a.push)
+        self.a.close()
+        self.a.cf.param.set_value.assert_called_with(kid.MODE, '0')

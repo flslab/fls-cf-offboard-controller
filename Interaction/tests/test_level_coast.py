@@ -356,7 +356,7 @@ class LevelCoastLoopTests(unittest.TestCase):
                 control.curve_clock['releases'], strict=True):
             self.assertLessEqual(release_time, dispatch_time)
 
-    def test_mixer_abort_continues_detection_without_retrying_kid(self):
+    def test_mixer_abort_does_not_retry_during_coast_preemption(self):
         control, commands, phases, _ = self.run_scenario(
             'model', command_mode='admittance', coast_command_mode='scurve',
             grace_start='release', grace_time=.03, scurve_completion_s=.30,
@@ -371,6 +371,22 @@ class LevelCoastLoopTests(unittest.TestCase):
         self.assertIn('Level Coast Duration Completed', events)
         self.assertTrue(any(.11 < t < .15 and name == 'send_position_setpoint'
                             for t,name,_ in commands))
+
+    def test_mixer_abort_restores_kid_only_for_a_new_push_after_standby(self):
+        control, _, phases, _ = self.run_scenario(
+            'model', command_mode='admittance', coast_command_mode='scurve',
+            grace_start='release', grace_time=.03, scurve_completion_s=.18,
+            duration=1.6, speed_fn=lambda t: 0.,
+            force_direction_fn=lambda _: [0., 1., 0.],
+            pressed_fn=lambda t: .08 <= t < .16 or 1.1 <= t < 1.25,
+            mixer_abort=True)
+        self.assertEqual(control.admittance_codes, [9001, 9001])
+        self.assertEqual(len(control.curve_clock['releases']), 2)
+        events = [c.args[0] for c in control._log_event.call_args_list]
+        for label in ('Aborted', 'Rewarming', 'Restored'):
+            self.assertEqual(events.count('Level Coast Admittance ' + label), 1)
+        self.assertEqual([p['command_mode'] for p in phases if p['phase'] == 'contact'],
+                         ['firmware_admittance', 'firmware_admittance'])
 
     def test_unconfirmed_admittance_release_prevents_scurve_dispatch(self):
         control, _, _, _ = self.run_scenario(
@@ -1285,12 +1301,31 @@ class LevelCoastLoopTests(unittest.TestCase):
             admittance.sample = lambda: {'fcKid.phase': 2 if admittance.push else 1}
             if mixer_abort:
                 admittance.cf = control.cf
-                admittance.sample = lambda: ({'fcKid.phase': 5, 'fcKid.reason': 5, 'fcKid.active': 0}
-                                             if admittance.push else {'fcKid.phase': 0 if admittance.fallback else 1})
+                admittance.enabled = True
+                warm = []
+                def sample():
+                    if admittance.push and len(control.admittance_codes) == 1:
+                        return {'fcKid.phase': 5, 'fcKid.reason': 5, 'fcKid.active': 0}
+                    ready = admittance.enabled and (not warm or clock['t']-warm[0] >= .30)
+                    return {'fcKid.phase': 2 if admittance.push else int(ready),
+                            'fcKid.active': int(admittance.push), 'fcKid.reason': 0,
+                            'fcKid.yieldN': .356 if admittance.enabled else 0.}
+                def mix(group, now):
+                    return {'time': now, 'fcKid.massG': 356 if warm else 0,
+                            'fcKid.mixFault': 0 if warm else 3, 'fcKid.mixMotor': 1,
+                            'fcKid.faultUs': 0 if warm else 12345}, 0.
                 def abort(row, log_event, phase):
                     with patch('Interaction.translation_admittance.confirm_firmware_mode_parameters'):
                         TranslationAdmittance.handle_abort(admittance, row, log_event, phase)
+                def recover(row, state, phase, log_event):
+                    with patch('Interaction.translation_admittance.confirm_firmware_mode_parameters'):
+                        TranslationAdmittance.recover(admittance, row, state, phase, log_event)
+                    if admittance.enabled and not warm:
+                        warm.append(clock['t'])
+                admittance.logs = SimpleNamespace(get_nearest_group_log_data=mix)
+                admittance.sample = sample
                 admittance.handle_abort = abort
+                admittance.recover = recover
             admittance.push_param = 'fcKid.pushXY'
             admittance.select_direction = lambda direction, yaw: (
                 TranslationAdmittance.select_direction(admittance, direction, yaw))

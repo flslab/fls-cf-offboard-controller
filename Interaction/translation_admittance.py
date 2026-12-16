@@ -1,6 +1,7 @@
 """Give FC KID horizontal authority only during the existing translation push."""
 
 import math
+import time
 
 from Interaction import fc_kid_active as kid
 from Interaction.firmware_parameter_confirmation import confirm_firmware_mode_parameters
@@ -49,6 +50,10 @@ class TranslationAdmittance:
         self.logs = logs
         self.settings = settings
         self.fallback = False
+        self.recover_mixer = False
+        self.quiet_since = None
+        self.reset_time = None
+        self.last_quiet = None
         self.enabled = False
         self.push = False
         self.push_param = kid.XY_PUSH_PARAM
@@ -70,12 +75,13 @@ class TranslationAdmittance:
             self.cf.param, timeout_s=.25, expected={kid.MODE: 3, self.push_param: 0})
 
     def sample(self):
-        expected_mode = 0 if self.fallback else 3
+        expected_mode = 0 if self.fallback and not self.enabled else 3
         if (int(self.cf.param.get_value(kid.MODE)) != expected_mode
                 or int(self.cf.param.get_value(self.push_param)) != (self.axis_code if self.push else 0)):
             raise RuntimeError('FC translation admittance authority changed during the mission')
         row = kid.fresh(self.logs, kid.GROUP)
-        if self.fallback and (row['fcKid.active'] or row['fcKid.phase'] not in (0, 5)):
+        allowed = (0, 1, 5) if self.enabled else (0, 5)
+        if self.fallback and (row['fcKid.active'] or row['fcKid.phase'] not in allowed):
             raise RuntimeError('Unexpected FC KID activity after position fallback')
         return row
 
@@ -94,11 +100,71 @@ class TranslationAdmittance:
         self.cf.param.set_value(kid.MODE, '0')
         confirm_firmware_mode_parameters(
             self.cf.param, timeout_s=.04, expected={kid.MODE: 0, self.push_param: 0})
+        self.recover_mixer = code == 5 and self.push and phase == 'contact'
+        self.reset_time = time.time()
+        self.quiet_since = None
         self.enabled = self.push = False
         self.axis_code = 0
         self.fallback = True
         log_event('Level Coast Admittance Disabled', {
-            'reason_code': code, 'contact_command': 'position_hold', 'until': 'mission_end'})
+            'reason_code': code, 'contact_command': 'position_hold',
+            'until': 'verified_standby' if self.recover_mixer else 'mission_end'})
+
+    def recover(self, row, state, hover_ready, log_event):
+        """Rebuild standby after a clipped motor request, never resume a failed contact."""
+        if not self.recover_mixer or not self.fallback:
+            return
+        # Only count consecutive, settled hover samples. A new contact while
+        # warming up keeps position control for that entire contact.
+        now = time.time()
+        quiet = (hover_ready and math.hypot(*state['velocity']) < .08
+                 and math.hypot(*state['angular_velocity']) < .2
+                 and max(map(abs, state['attitude_rpy'][:2])) < math.radians(5)
+                 and all(7000 < state['motor_state'][f'motor.m{i}'] < 65535
+                         for i in range(1, 5)))
+        if not quiet:
+            self.quiet_since = None
+            return
+        stamp = state['time']
+        if self.quiet_since is None or not 0 < stamp - self.last_quiet <= .05:
+            self.quiet_since = stamp
+        self.last_quiet = stamp
+        if stamp - self.quiet_since < .1:
+            return
+        mix, skew = self.logs.get_nearest_group_log_data(kid.MIX_GROUP, now)
+        if (not mix or skew is None or not 0 <= skew < .1
+                or not self.reset_time < mix['time'] <= now
+                or row['fcKid.reason'] != 0 or row['fcKid.active']):
+            return
+        mass = kid._yield_mass(self.settings)
+        threshold = kid._yield_force(self.settings)
+        if not self.enabled:
+            # mode=0 clears kidRun, but preserves the fault snapshot. Save it
+            # before mode=3 clears it. Only range faults 3/4 are retryable.
+            if row['fcKid.phase'] != 0 or row['fcKid.yieldN'] != 0 or mix[kid.MASS_PARAM] != 0:
+                return
+            if (mix['fcKid.mixFault'] not in (3, 4) or not mix['fcKid.faultUs']
+                    or mix['fcKid.mixMotor'] not in (1, 2, 3, 4)):
+                self.recover_mixer = False
+                log_event('Level Coast Admittance Recovery Rejected', {'mixer': mix})
+                return
+            log_event('Level Coast Admittance Rewarming', {'mixer': mix})
+            self.enabled = True
+            self.cf.param.set_value(kid.MODE, '3')
+            confirm_firmware_mode_parameters(
+                self.cf.param, timeout_s=.04, expected={kid.MODE: 3, self.push_param: 0,
+                                                       kid.MASS_PARAM: mass, kid.YIELD_PARAM: threshold})
+            self.reset_time = time.time()
+            return
+        if row['fcKid.phase'] != 1:
+            return
+        if (mix[kid.MASS_PARAM] != mass or kid._fc_float(row['fcKid.yieldN']) != threshold
+                or mix['fcKid.mixFault'] != 0 or mix['fcKid.faultUs'] != 0):
+            self.recover_mixer = False
+            log_event('Level Coast Admittance Recovery Rejected', {'mixer': mix, 'sample': row})
+            return
+        self.fallback = self.recover_mixer = False
+        log_event('Level Coast Admittance Restored', {'sample': row, 'mixer': mix})
 
     def select_direction(self, direction, yaw):
         """Latch body azimuth on contact. Zero releases, 1..36000 encode centidegrees."""
