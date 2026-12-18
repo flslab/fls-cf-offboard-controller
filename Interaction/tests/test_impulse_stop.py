@@ -41,6 +41,28 @@ class ImpulseStopTests(unittest.TestCase):
             }},
         })
 
+    def test_admittance_stop_uses_contact_mass_including_zt(self):
+        mission = self.mission_with_friction(friction_mu=.03)
+        config = mission['Interaction']['config']
+        level = config['level_coast']
+        level['command_mode'] = 'admittance'
+        options = config['wrench_interaction']['firmware_auto_brake']['impulse_stop']
+        del options['mass_kg']
+        for grams in (10, 89, 178, 356, 10000):
+            with self.subTest(grams=grams):
+                level['admittance'] = {'target_mass_g': grams}
+                resolved = configuration(mission)
+                self.assertEqual(resolved['mass_kg'], grams / 1000.)
+                self.assertAlmostEqual(resolved['friction_decel_m_s2'], .2943)
+                self.assertNotIn('mass_kg', options)
+        options['mass_kg'] = .356
+        level['admittance'] = {'target_mass_g': 89}
+        self.assertEqual(configuration(mission)['mass_kg'], .089)
+        for grams in (None, True, 9, 89.5, 10001):
+            level['admittance'] = {'target_mass_g': grams}
+            with self.assertRaisesRegex(ValueError, 'target_mass_g'):
+                configuration(mission)
+
     def test_friction_mu_gives_the_same_stop_request_as_equivalent_deceleration(self):
         mission = self.mission_with_friction(friction_mu=0.1019367991845056)
         mu_options = configuration(mission)

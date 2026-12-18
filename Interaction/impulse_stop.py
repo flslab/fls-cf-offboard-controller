@@ -29,6 +29,14 @@ def configuration(mission):
             or profile.get('handoff') != 'curve_endpoint_forward'
             or profile.get('state_matched_start') or profile.get('friction_from_interaction')):
         raise ValueError('impulse_stop requires KID specific force and compensated S-curve distance tracking')
+    level = config.get('level_coast') or {}
+    if level.get('command_mode') == 'admittance':
+        # Use the requested mass even when a light object uses ZT during contact.
+        settings = level.get('admittance')
+        grams = settings.get('target_mass_g') if isinstance(settings, dict) else None
+        if type(grams) is not int or not 10 <= grams <= 10000:
+            raise ValueError('impulse_stop requires admittance.target_mass_g in 10–10000 whole grams')
+        options = dict(options, mass_kg=grams / 1000.)
     uses_mu = 'friction_mu' in options
     if uses_mu and 'friction_decel_m_s2' in options:
         raise ValueError('impulse_stop requires exactly one of friction_mu and friction_decel_m_s2')
